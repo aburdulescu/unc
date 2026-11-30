@@ -28,14 +28,14 @@ void unc_assert_fail(const char *expr, const char *file, int line, const char *f
 #define unc_assert(x) ((void)((x) || (unc_assert_fail(#x, __FILE__, __LINE__, __func__), 0)))
 
 typedef const char* Error;
-typedef uint8_t u8;
+typedef uint8_t  u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
-typedef int8_t i8;
-typedef int16_t i16;
-typedef int32_t i32;
-typedef int64_t i64;
+typedef int8_t   i8;
+typedef int16_t  i16;
+typedef int32_t  i32;
+typedef int64_t  i64;
 
 static
 volatile sig_atomic_t g_shutdown = 0;
@@ -249,11 +249,6 @@ Error tcp_set_nonblocking(int fd)
 }
 
 static
-u16 le_u16_get(const u8* b) {
-    return (u32)b[0] | ((u32)b[1] << 8);
-}
-
-static
 u32 le_u32_get(const u8* b)
 {
     return (u32)b[0] | ((u32)b[1] << 8) | ((u32)b[2] << 16) | ((u32)b[3] << 24);
@@ -263,13 +258,6 @@ static
 u64 le_u64_get(const u8* b)
 {
     return (u64)b[0] | ((u64)b[1] << 8) | ((u64)b[2] << 16) | ((u64)b[3] << 24) | ((u64)b[4] << 32) | ((u64)b[5] << 40) | ((u64)b[6] << 48) | ((u64)b[7] << 56);
-}
-
-static
-void le_u16_put(u8* b, u16 v)
-{
-    b[0] = (u8)(v);
-    b[1] = (u8)(v >> 8);
 }
 
 static
@@ -478,11 +466,279 @@ void filepath_join(char* result, const char* path1, const char* path2)
     snprintf(result, PATH_MAX, "%s/%s", path1, path2);
 }
 
+static
+int cmd_serve(char** args, int args_len)
+{
+    if (args_len < 2) {
+        fprintf(stderr, "usage: unc serve DIRPATH\n");
+        return 1;
+    }
+    const char* files_dir = args[1];
+
+    const char* address = "0.0.0.0";
+    const int port = 10224;
+
+    TcpListener listener = {.fd = -1};
+    Error err = tcp_listen(&listener, address, port);
+    if (err != NULL) {
+        fprintf(stderr, "error: tcp_listen: %s\n", err);
+        return 1;
+    }
+
+    printf("tcp listener on %s:%d\n", address, port);
+
+    while (!g_shutdown) {
+        TcpConnection conn = {.fd = -1};
+        int rc = tcp_accept(listener, &conn);
+        if (rc != 0) {
+            if (g_shutdown) break;
+            if (rc == EINTR) continue;
+            fprintf(stderr, "error: tcp_accept: %s\n", strerror(rc));
+            continue;
+        }
+
+        err = tcp_set_nonblocking(conn.fd);
+        if (err != NULL) {
+            fprintf(stderr, "error: nonblocking: %s\n", err);
+            close(conn.fd);
+            continue;
+        }
+
+        const u32 header_buf_len = MsgHeader_len;
+        u8* header_buf = malloc(header_buf_len);
+        err = tcp_recv_all(conn.fd, header_buf, header_buf_len);
+        if (err != NULL) {
+            fprintf(stderr, "error: recv: %s\n", err);
+        } else {
+            MsgHeader header = MsgHeader_deserialize(header_buf, header_buf_len);
+            printf("header.msg = %u\n", header.msg);
+            printf("header.msg_len = %u\n", header.msg_len);
+
+            const u32 msg_buf_len = header.msg_len;
+            u8* msg_buf = malloc(msg_buf_len);
+            err = tcp_recv_all(conn.fd, msg_buf, msg_buf_len);
+            if (err != NULL) {
+                fprintf(stderr, "error: recv: %s\n", err);
+            } else {
+                switch (header.msg) {
+                case Msg_PUSH:
+                {
+                    MsgPush msg = MsgPush_deserialize(msg_buf, msg_buf_len);
+
+                    printf("msg.file = %s\n", msg.file);
+                    printf("msg.hashes_len = %u\n", msg.hashes_len);
+
+                    char filepath[PATH_MAX];
+                    filepath_join(filepath, files_dir, msg.file);
+
+                    struct stat st = {0};
+                    if (stat(filepath, &st) == -1) {
+                        if (errno == ENOENT) {
+                            // file does not exist => send back the same msg
+
+                            Error err = tcp_send_all(conn.fd, header_buf, header_buf_len);
+                            if (err != NULL) {
+                                fprintf(stderr, "error: tcp_send_all: %s\n", err);
+                            } else {
+                                Error err = tcp_send_all(conn.fd, msg_buf, msg_buf_len);
+                                if (err != NULL) {
+                                    fprintf(stderr, "error: tcp_send_all: %s\n", err);
+                                }
+                            }
+
+                        } else {
+                            fprintf(stderr, "error: stat: %s\n", strerror(errno));
+                        }
+                    } else {
+                        Hashes hashes = hashes_init(10);
+                        Error err = hash_file(filepath, &hashes);
+                        if (err != NULL) {
+                            fprintf(stderr, "error: hash_file: %s\n", err);
+                        } else {
+                            printf("hashes.len = %u\n", hashes.len);
+
+                            // gather differences
+                            Hashes hashes_diff = hashes_init(10);
+                            {
+                                const u32 min_len = (hashes.len < msg.hashes_len) ? hashes.len : msg.hashes_len;
+                                for (u64 i = 0; i < min_len; i += 1) {
+                                    if (hashes.ptr[i] != msg.hashes[i]) {
+                                        hashes_append(&hashes_diff, msg.hashes[i]);
+                                    }
+                                }
+                                if (msg.hashes_len > min_len) {
+                                    for (u64 i = min_len; i < msg.hashes_len; i += 1) {
+                                        hashes_append(&hashes_diff, msg.hashes[i]);
+                                    }
+                                }
+                            }
+
+                            // send response
+                            {
+                                const u32 msg_len = MsgPush_len(0, hashes_diff.len);
+
+                                const MsgHeader header = {
+                                    .msg = Msg_PUSH,
+                                    .msg_len = msg_len,
+                                };
+
+                                MsgPush msg = {
+                                    .hashes_len = hashes_diff.len,
+                                    .hashes = hashes_diff.ptr,
+                                };
+
+                                const u32 buf_len = MsgHeader_len + msg_len;
+                                u8* buf = malloc(buf_len);
+
+                                MsgHeader_serialize(header, buf, MsgHeader_len);
+                                MsgPush_serialize(msg, buf + MsgHeader_len, msg_len);
+
+                                Error err = tcp_send_all(conn.fd, buf, buf_len);
+                                if (err != NULL) {
+                                    close(conn.fd);
+                                    fprintf(stderr, "error: tcp_send_all: %s\n", err);
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+
+                } break;
+                default:
+                {
+                    fprintf(stderr, "error: unknown command: %d\n", header.msg);
+                } break;
+                }
+            }
+        }
+
+        close(conn.fd);
+    }
+
+    printf("tcp listener stopped\n");
+
+    close(listener.fd);
+
+    return 0;
+}
+
+static
+int cmd_push(char** args, int args_len)
+{
+    if (args_len < 2) {
+        fprintf(stderr, "usage: unc push FILEPATH\n");
+        return 1;
+    }
+    const char* filepath = args[1];
+
+    Hashes hashes = hashes_init(10);
+    {
+        Error err = hash_file(filepath, &hashes);
+        if (err != NULL) {
+            fprintf(stderr, "error: hash_file: %s\n", err);
+            return 1;
+        }
+    }
+
+    TcpConnection conn = {.fd = -1};
+
+    // connect to server
+    {
+        const int port = 10224;
+
+        Error err = tcp_dial(&conn, "127.0.0.1", port);
+        if (err != NULL) {
+            fprintf(stderr, "error: tcp_dial: %s\n", err);
+            return 1;
+        }
+
+        err = tcp_set_nonblocking(conn.fd);
+        if (err != NULL) {
+            close(conn.fd);
+            fprintf(stderr, "error: tcp_set_nonblocking: %s\n", err);
+            return 1;
+        }
+    }
+
+    // hanshake => exchange hashes
+
+    // request
+    {
+        char* file = strdup(filepath_base(filepath));
+        const u32 file_len = strlen(file) + 1;
+
+        const u32 msg_len = MsgPush_len(file_len, hashes.len);
+
+        const MsgHeader header = {
+            .msg = Msg_PUSH,
+            .msg_len = msg_len,
+        };
+
+        MsgPush msg = {
+            .file_len = file_len,
+            .file = file,
+            .hashes_len = hashes.len,
+            .hashes = hashes.ptr,
+        };
+
+        const u32 buf_len = MsgHeader_len + msg_len;
+        u8* buf = malloc(buf_len);
+
+        MsgHeader_serialize(header, buf, MsgHeader_len);
+        MsgPush_serialize(msg, buf + MsgHeader_len, msg_len);
+
+        Error err = tcp_send_all(conn.fd, buf, buf_len);
+        if (err != NULL) {
+            close(conn.fd);
+            fprintf(stderr, "error: tcp_send_all: %s\n", err);
+            return 1;
+        }
+    }
+
+    // response
+    {
+        const u32 header_buf_len = MsgHeader_len;
+        u8* header_buf = malloc(header_buf_len);
+        Error err = tcp_recv_all(conn.fd, header_buf, header_buf_len);
+        if (err != NULL) {
+            fprintf(stderr, "error: recv: %s\n", err);
+        } else {
+            MsgHeader header = MsgHeader_deserialize(header_buf, header_buf_len);
+            printf("header.msg = %u\n", header.msg);
+            printf("header.msg_len = %u\n", header.msg_len);
+
+            const u32 msg_buf_len = header.msg_len;
+            u8* msg_buf = malloc(msg_buf_len);
+            err = tcp_recv_all(conn.fd, msg_buf, msg_buf_len);
+            if (err != NULL) {
+                fprintf(stderr, "error: recv: %s\n", err);
+            } else {
+                MsgPush msg = MsgPush_deserialize(msg_buf, msg_buf_len);
+
+                printf("msg.hashes_len = %u\n", msg.hashes_len);
+
+                for (u64 i = 0; i < msg.hashes_len; i += 1) {
+                    printf("send hash %" PRIx64 "\n", msg.hashes[i]);
+                }
+            }
+        }
+    }
+
+    close(conn.fd);
+
+    return 0;
+}
+
+static
+int cmd_pull(char** args, int args_len)
+{
+    (void)args;
+    (void)args_len;
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
-    (void)le_u16_get;
-    (void)le_u16_put;
-
     const int args_len = argc - 1;
     char** args = argv + 1;
 
@@ -490,8 +746,6 @@ int main(int argc, char** argv)
         fprintf(stderr, "error: need subcommand\n");
         return 1;
     }
-
-    const int port = 10224;
 
     struct sigaction sa = {0};
     sa.sa_handler = handle_signal;
@@ -504,264 +758,10 @@ int main(int argc, char** argv)
     }
 
     const char* cmd = args[0];
-    if (strcmp(cmd, "serve") == 0) {
-
-        if (args_len < 2) {
-            fprintf(stderr, "usage: unc serve DIRPATH\n");
-            return 1;
-        }
-        const char* files_dir = args[1];
-
-        const char* address = "0.0.0.0";
-        TcpListener listener = {.fd = -1};
-        Error err = tcp_listen(&listener, address, port);
-        if (err != NULL) {
-            fprintf(stderr, "error: tcp_listen: %s\n", err);
-            return 1;
-        }
-
-        printf("tcp listener on %s:%d\n", address, port);
-
-        while (!g_shutdown) {
-            TcpConnection conn = {.fd = -1};
-            int rc = tcp_accept(listener, &conn);
-            if (rc != 0) {
-                if (g_shutdown) break;
-                if (rc == EINTR) continue;
-                fprintf(stderr, "error: tcp_accept: %s\n", strerror(rc));
-                continue;
-            }
-
-            err = tcp_set_nonblocking(conn.fd);
-            if (err != NULL) {
-                fprintf(stderr, "error: nonblocking: %s\n", err);
-                close(conn.fd);
-                continue;
-            }
-
-            const u32 header_buf_len = MsgHeader_len;
-            u8* header_buf = malloc(header_buf_len);
-            err = tcp_recv_all(conn.fd, header_buf, header_buf_len);
-            if (err != NULL) {
-                fprintf(stderr, "error: recv: %s\n", err);
-            } else {
-                MsgHeader header = MsgHeader_deserialize(header_buf, header_buf_len);
-                printf("header.msg = %u\n", header.msg);
-                printf("header.msg_len = %u\n", header.msg_len);
-
-                const u32 msg_buf_len = header.msg_len;
-                u8* msg_buf = malloc(msg_buf_len);
-                err = tcp_recv_all(conn.fd, msg_buf, msg_buf_len);
-                if (err != NULL) {
-                    fprintf(stderr, "error: recv: %s\n", err);
-                } else {
-                    switch (header.msg) {
-                    case Msg_PUSH:
-                    {
-                        MsgPush msg = MsgPush_deserialize(msg_buf, msg_buf_len);
-
-                        printf("msg.file = %s\n", msg.file);
-                        printf("msg.hashes_len = %u\n", msg.hashes_len);
-
-                        char filepath[PATH_MAX];
-                        filepath_join(filepath, files_dir, msg.file);
-
-                        struct stat st = {0};
-                        if (stat(filepath, &st) == -1) {
-                            if (errno == ENOENT) {
-                                // file does not exist => send back the same msg
-
-                                Error err = tcp_send_all(conn.fd, header_buf, header_buf_len);
-                                if (err != NULL) {
-                                    fprintf(stderr, "error: tcp_send_all: %s\n", err);
-                                } else {
-                                    Error err = tcp_send_all(conn.fd, msg_buf, msg_buf_len);
-                                    if (err != NULL) {
-                                        fprintf(stderr, "error: tcp_send_all: %s\n", err);
-                                    }
-                                }
-
-                            } else {
-                                fprintf(stderr, "error: stat: %s\n", strerror(errno));
-                            }
-                        } else {
-                            Hashes hashes = hashes_init(10);
-                            Error err = hash_file(filepath, &hashes);
-                            if (err != NULL) {
-                                fprintf(stderr, "error: hash_file: %s\n", err);
-                            } else {
-                                printf("hashes.len = %u\n", hashes.len);
-
-                                // gather differences
-                                Hashes hashes_diff = hashes_init(10);
-                                {
-                                    const u32 min_len = (hashes.len < msg.hashes_len) ? hashes.len : msg.hashes_len;
-                                    for (u64 i = 0; i < min_len; i += 1) {
-                                        if (hashes.ptr[i] != msg.hashes[i]) {
-                                            hashes_append(&hashes_diff, msg.hashes[i]);
-                                        }
-                                    }
-                                    if (msg.hashes_len > min_len) {
-                                        for (u64 i = min_len; i < msg.hashes_len; i += 1) {
-                                            hashes_append(&hashes_diff, msg.hashes[i]);
-                                        }
-                                    }
-                                }
-
-                                // send response
-                                {
-                                    const u32 msg_len = MsgPush_len(0, hashes_diff.len);
-
-                                    const MsgHeader header = {
-                                        .msg = Msg_PUSH,
-                                        .msg_len = msg_len,
-                                    };
-
-                                    MsgPush msg = {
-                                        .hashes_len = hashes_diff.len,
-                                        .hashes = hashes_diff.ptr,
-                                    };
-
-                                    const u32 buf_len = MsgHeader_len + msg_len;
-                                    u8* buf = malloc(buf_len);
-
-                                    MsgHeader_serialize(header, buf, MsgHeader_len);
-                                    MsgPush_serialize(msg, buf + MsgHeader_len, msg_len);
-
-                                    Error err = tcp_send_all(conn.fd, buf, buf_len);
-                                    if (err != NULL) {
-                                        close(conn.fd);
-                                        fprintf(stderr, "error: tcp_send_all: %s\n", err);
-                                        return 1;
-                                    }
-                                }
-                            }
-
-                        }
-
-                    } break;
-                    default:
-                    {
-                        fprintf(stderr, "error: unknown command: %d\n", header.msg);
-                    } break;
-                    }
-                }
-            }
-
-            close(conn.fd);
-        }
-
-        printf("tcp listener stopped\n");
-
-        close(listener.fd);
-
-    } else if (strcmp(cmd, "push") == 0) {
-
-        if (args_len < 2) {
-            fprintf(stderr, "usage: unc push FILEPATH\n");
-            return 1;
-        }
-        const char* filepath = args[1];
-
-        Hashes hashes = hashes_init(10);
-        {
-            Error err = hash_file(filepath, &hashes);
-            if (err != NULL) {
-                fprintf(stderr, "error: hash_file: %s\n", err);
-                return 1;
-            }
-        }
-
-        TcpConnection conn = {.fd = -1};
-
-        // connect to server
-        {
-            Error err = tcp_dial(&conn, "127.0.0.1", port);
-            if (err != NULL) {
-                fprintf(stderr, "error: tcp_dial: %s\n", err);
-                return 1;
-            }
-
-            err = tcp_set_nonblocking(conn.fd);
-            if (err != NULL) {
-                close(conn.fd);
-                fprintf(stderr, "error: tcp_set_nonblocking: %s\n", err);
-                return 1;
-            }
-        }
-
-        // hanshake => exchange hashes
-        {
-            // request
-            {
-                char* file = strdup(filepath_base(filepath));
-                const u32 file_len = strlen(file) + 1;
-
-                const u32 msg_len = MsgPush_len(file_len, hashes.len);
-
-                const MsgHeader header = {
-                    .msg = Msg_PUSH,
-                    .msg_len = msg_len,
-                };
-
-                MsgPush msg = {
-                    .file_len = file_len,
-                    .file = file,
-                    .hashes_len = hashes.len,
-                    .hashes = hashes.ptr,
-                };
-
-                const u32 buf_len = MsgHeader_len + msg_len;
-                u8* buf = malloc(buf_len);
-
-                MsgHeader_serialize(header, buf, MsgHeader_len);
-                MsgPush_serialize(msg, buf + MsgHeader_len, msg_len);
-
-                Error err = tcp_send_all(conn.fd, buf, buf_len);
-                if (err != NULL) {
-                    close(conn.fd);
-                    fprintf(stderr, "error: tcp_send_all: %s\n", err);
-                    return 1;
-                }
-            }
-
-            // response
-            {
-                const u32 header_buf_len = MsgHeader_len;
-                u8* header_buf = malloc(header_buf_len);
-                Error err = tcp_recv_all(conn.fd, header_buf, header_buf_len);
-                if (err != NULL) {
-                    fprintf(stderr, "error: recv: %s\n", err);
-                } else {
-                    MsgHeader header = MsgHeader_deserialize(header_buf, header_buf_len);
-                    printf("header.msg = %u\n", header.msg);
-                    printf("header.msg_len = %u\n", header.msg_len);
-
-                    const u32 msg_buf_len = header.msg_len;
-                    u8* msg_buf = malloc(msg_buf_len);
-                    err = tcp_recv_all(conn.fd, msg_buf, msg_buf_len);
-                    if (err != NULL) {
-                        fprintf(stderr, "error: recv: %s\n", err);
-                    } else {
-                        MsgPush msg = MsgPush_deserialize(msg_buf, msg_buf_len);
-
-                        printf("msg.hashes_len = %u\n", msg.hashes_len);
-
-                        for (u64 i = 0; i < msg.hashes_len; i += 1) {
-                            printf("send hash %" PRIx64 "\n", msg.hashes[i]);
-                        }
-                    }
-                }
-            }
-        }
-
-        close(conn.fd);
-
-    } else if (strcmp(cmd, "pull") == 0) {
-
-        // TODO
-
-    } else {
+    if (strcmp(cmd, "serve") == 0) return cmd_serve(args, args_len);
+    else if (strcmp(cmd, "push") == 0) return cmd_push(args, args_len);
+    else if (strcmp(cmd, "pull") == 0) return cmd_pull(args, args_len);
+    else {
         fprintf(stderr, "error: unknown subcommand '%s'\n", cmd);
         return 1;
     }
