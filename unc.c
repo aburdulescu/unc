@@ -531,6 +531,14 @@ int cmd_serve(char** args, int args_len)
                     char filepath[PATH_MAX];
                     filepath_join(filepath, files_dir, msg.file);
 
+                    // 1. if foo.part exists -> resume from part. diff -> request needed -> write to part. ignore foo file
+                    // 2. else if foo exists -> hash and diff foo. if no diff -> done. if diff -> request needed -> write to part
+                    // 3. else (neither exists) -> fresh transfer -> request all -> write to part -> rename
+                    // 4. fsync(part) -> rename(part, target) -> fsync(target)
+                    // 5. signal completed to client
+                    //
+                    // in short: use part if exists -> otherwise use full if exists -> otherwise transfer from scratch
+
                     struct stat st = {0};
                     if (stat(filepath, &st) == -1) {
                         if (errno == ENOENT) {
