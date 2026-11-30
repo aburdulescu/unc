@@ -538,6 +538,17 @@ int cmd_serve(char** args, int args_len)
                     // 5. signal completed to client
                     //
                     // in short: use part if exists -> otherwise use full if exists -> otherwise transfer from scratch
+                    //
+                    // better:
+                    // client sends: PUSH{file_name, file_size, file_hashes[N]}
+                    // server:
+                    // 1. check for part -> hashes it -> if complete send DONE -> else send back to client index of first diff chunk(K) -> RESUME{K}
+                    // 2. check for target -> hashes it -> if complete send DONE -> else rename to part send back to client index of first diff chunk(K) -> RESUME{K}
+                    // 3. part and target not exist -> RESUME{0}
+                    // 4. if RESUME was sent -> recv chunks -> write to part -> rename(part, target) -> send DONE
+                    //
+                    // NOTES:
+                    // - append only, always write from first different chunk
 
                     struct stat st = {0};
                     if (stat(filepath, &st) == -1) {
