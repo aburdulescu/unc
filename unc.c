@@ -102,19 +102,14 @@ Error tcp_listen(TcpListener* self, const char* address, int port)
 static
 int tcp_accept(TcpListener self, TcpConnection* conn)
 {
-    struct sockaddr_storage addr;
-    socklen_t addrlen = sizeof(addr);
-
-    int fd = accept(self.fd, (struct sockaddr*)&addr, &addrlen);
+    int fd = accept(self.fd, NULL, NULL);
     if (fd == -1) return errno;
-
     conn->fd = fd;
-
     return 0;
 }
 
 static
-Error tcp_dial(TcpConnection* self, const char* address, int port)
+Error tcp_dial(TcpConnection* self, const char* address, int port, int timeout_ms)
 {
     char port_str[16] = {0};
     snprintf(port_str, sizeof(port_str), "%d", port);
@@ -131,22 +126,69 @@ Error tcp_dial(TcpConnection* self, const char* address, int port)
     for (struct addrinfo* rp = res; rp != NULL; rp = rp->ai_next) {
         int fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (fd < 0) continue;
-        // TODO: make this cancellable
-        if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
-            freeaddrinfo(res);
-            self->fd = fd;
-            return NULL;  // success
+
+        // nonblocking BEFORE connect
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            fprintf(stderr, "warning: tcp_dial: fcntl: %s\n", strerror(errno));
+            close(fd);
+            continue;
         }
 
-        char ipstr[INET6_ADDRSTRLEN] = {0};
-        inet_ntop(rp->ai_family, &((struct sockaddr_in*)rp->ai_addr)->sin_addr, ipstr, sizeof(ipstr));
-        fprintf(stderr, "warning: tcp_dial (%s:%d): %s\n", ipstr, port, strerror(errno));
-        close(fd);
+        int cr = connect(fd, rp->ai_addr, rp->ai_addrlen);
+        if (cr < 0 && errno != EINPROGRESS) {
+            char ipstr[INET6_ADDRSTRLEN] = {0};
+            inet_ntop(rp->ai_family,
+                      rp->ai_family == AF_INET ? (void*)&((struct sockaddr_in*)rp->ai_addr)->sin_addr : (void*)&((struct sockaddr_in6*)rp->ai_addr)->sin6_addr,
+                      ipstr,
+                      sizeof(ipstr));
+            fprintf(stderr, "warning: tcp_dial (%s:%d): %s\n", ipstr, port, strerror(errno));
+            close(fd);
+            continue;
+        }
+
+        if (cr < 0) { // EINPROGRESS: wait for completion
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+            int pr;
+            do {
+                pfd.revents = 0;
+                pr = poll(&pfd, 1, timeout_ms);
+            } while (pr < 0 && errno == EINTR);
+
+            if (pr < 0) {
+                fprintf(stderr, "warning: tcp_dial: poll: %s\n", strerror(errno));
+                close(fd);
+                continue;
+            }
+            if (pr == 0) {
+                fprintf(stderr, "warning: tcp_dial: connect timeout after %d ms\n", timeout_ms);
+                close(fd);
+                continue;
+            }
+
+            // writable may mean success OR async failure - SO_ERROR tells us
+            int err = 0;
+            socklen_t len = sizeof(err);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0) {
+                fprintf(stderr, "warning: tcp_dial: getsockopt: %s\n", strerror(errno));
+                close(fd);
+                continue;
+            }
+            if (err != 0) {
+                fprintf(stderr, "warning: tcp_dial: connect: %s\n", strerror(err));
+                close(fd);
+                continue;
+            }
+        }
+
+        // success - leave nonblocking, caller expects that
+        freeaddrinfo(res);
+        self->fd = fd;
+
+        return NULL;
     }
 
     freeaddrinfo(res);
-
-    // all attempts failed
     return "failed to create socket";
 }
 
@@ -781,7 +823,7 @@ int cmd_send(char** args, int args_len)
     {
         const int port = 10224;
 
-        Error err = tcp_dial(&conn, "127.0.0.1", port);
+        Error err = tcp_dial(&conn, "127.0.0.1", port, 1000);
         if (err != NULL) {
             fprintf(stderr, "error: tcp_dial: %s\n", err);
             return 1;
