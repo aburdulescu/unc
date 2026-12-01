@@ -499,7 +499,7 @@ MsgFile MsgFile_deserialize(const u8* b, u32 n)
 }
 
 typedef struct MsgResume {
-    u64 chunk_index;
+    u64 index;
 } MsgResume;
 
 static const u32 MsgResume_len = sizeof(u64);
@@ -509,7 +509,7 @@ void MsgResume_serialize(MsgResume self, u8* b, u32 n)
 {
     unc_assert(n >= MsgResume_len);
 
-    le_u64_put(b, self.chunk_index);
+    le_u64_put(b, self.index);
     b += sizeof(u64);
     n -= sizeof(u64);
 }
@@ -521,7 +521,7 @@ MsgResume MsgResume_deserialize(const u8* b, u32 n)
 
     MsgResume self = {0};
 
-    self.chunk_index = le_u64_get(b);
+    self.index = le_u64_get(b);
     b += sizeof(u64);
     n -= sizeof(u64);
 
@@ -701,11 +701,16 @@ const char* filepath_base(const char* path)
     return slash != NULL ? slash + 1 : path;
 }
 
+typedef struct HashResult {
+    int resume;
+    u64 index;
+} HashResult;
+
 static
-Error hash_and_compare(const char* path, MsgFile msg_file, u64* chunk_index, int* resume)
+Error hash_and_compare(const char* path, MsgFile msg_file, HashResult* result)
 {
-    *resume = 0;
-    *chunk_index = 0;
+    result->resume = 0;
+    result->index = 0;
 
     Hashes hashes = hashes_init(10);
     Error err = hash_file(path, &hashes);
@@ -721,15 +726,15 @@ Error hash_and_compare(const char* path, MsgFile msg_file, u64* chunk_index, int
         const u32 min_len = (hashes.len < msg_file.hashes_len) ? hashes.len : msg_file.hashes_len;
         for (u64 i = 0; i < min_len; i += 1) {
             if (hashes.ptr[i] != msg_file.hashes[i]) {
-                *chunk_index = i;
-                *resume = 1;
+                result->index = i;
+                result->resume = 1;
                 break;
             }
         }
         // check if file matches but is smaller than new one
-        if (!*resume && hashes.len != msg_file.hashes_len) {
-            *resume = 1;
-            *chunk_index = min_len;
+        if (!result->resume && hashes.len != msg_file.hashes_len) {
+            result->resume = 1;
+            result->index = min_len;
         }
     }
 
@@ -737,9 +742,9 @@ Error hash_and_compare(const char* path, MsgFile msg_file, u64* chunk_index, int
 }
 
 static
-Error receive_chunks_and_write(TcpConnection conn, MsgFile msg_file, u64 chunk_index, int fd_part)
+Error receive_chunks_and_write(TcpConnection conn, MsgFile msg_file, u64 index, int fd_part)
 {
-    for (u64 i = chunk_index; i < msg_file.hashes_len; i += 1) {
+    for (u64 i = index; i < msg_file.hashes_len; i += 1) {
         const u32 header_buf_len = MsgHeader_len;
         u8* header_buf = malloc(header_buf_len);
         Error err = tcp_recv_all(conn.fd, header_buf, header_buf_len);
@@ -945,8 +950,10 @@ int cmd_recv(char** args, int args_len)
         // NOTES:
         // - append only, always write from first different chunk
 
-        int resume = 0;
-        u64 chunk_index = 0;
+        HashResult result = {
+            .resume = 0,
+            .index = 0,
+        };
 
         // 1. check for part
         struct stat st = {0};
@@ -972,18 +979,18 @@ int cmd_recv(char** args, int args_len)
                 // errno == ENOENT -> full does not exist
 
                 // 3. part and full do not exist
-                resume = 1;
-                chunk_index = 0;
+                result.resume = 1;
+                result.index = 0;
             } else {
                 // full exists
-                err = hash_and_compare(path_full, msg_file, &chunk_index, &resume);
+                err = hash_and_compare(path_full, msg_file, &result);
                 if (err != NULL) {
                     fprintf(stderr, "error: hash_and_compare: %s\n", err);
                     close(conn.fd);
                     close(listener.fd);
                     return 1;
                 }
-                if (resume) {
+                if (result.resume) {
                     // rename to part
                     if (rename(path_full, path_part) == -1) {
                         fprintf(stderr, "error: rename: %s\n", strerror(errno));
@@ -995,7 +1002,7 @@ int cmd_recv(char** args, int args_len)
             }
         } else {
             // part exists
-            err = hash_and_compare(path_part, msg_file, &chunk_index, &resume);
+            err = hash_and_compare(path_part, msg_file, &result);
             if (err != NULL) {
                 fprintf(stderr, "error: hash_and_compare: %s\n", err);
                 close(conn.fd);
@@ -1004,7 +1011,7 @@ int cmd_recv(char** args, int args_len)
             }
         }
 
-        if (!resume) {
+        if (!result.resume) {
             // send DONE
 
             const u32 buf_len = MsgHeader_len;
@@ -1020,14 +1027,14 @@ int cmd_recv(char** args, int args_len)
                 return 1;
             }
         } else {
-            // send RESUME(chunk_index)
+            // send RESUME(index)
             {
                 const u32 msg_len = MsgResume_len;
                 const u32 buf_len = MsgHeader_len + msg_len;
                 u8* buf = malloc(buf_len);
 
                 const MsgHeader header = { .msg = MSG_RESUME, .msg_len = msg_len };
-                const MsgResume msg = { .chunk_index = chunk_index };
+                const MsgResume msg = { .index = result.index };
 
                 MsgHeader_serialize(header, buf, MsgHeader_len);
                 MsgResume_serialize(msg, buf + MsgHeader_len, msg_len);
@@ -1050,7 +1057,7 @@ int cmd_recv(char** args, int args_len)
                 close(listener.fd);
                 return 1;
             }
-            if (lseek(fd_part, chunk_index * CHUNK_LEN, SEEK_SET) == -1) {
+            if (lseek(fd_part, result.index * CHUNK_LEN, SEEK_SET) == -1) {
                 fprintf(stderr, "error: lseek: %s\n", strerror(errno));
                 close(fd_part);
                 close(conn.fd);
@@ -1058,7 +1065,7 @@ int cmd_recv(char** args, int args_len)
                 return 1;
             }
 
-            err = receive_chunks_and_write(conn, msg_file, chunk_index, fd_part);
+            err = receive_chunks_and_write(conn, msg_file, result.index, fd_part);
             if (err != NULL) {
                 fprintf(stderr, "error: handle_chunks: %s\n", err);
                 close(fd_part);
@@ -1228,9 +1235,9 @@ int cmd_send(char** args, int args_len)
                 } else {
                     MsgResume msg = MsgResume_deserialize(msg_buf, msg_buf_len);
 
-                    printf("msg.chunk_index = %" PRIu64 "\n", msg.chunk_index);
+                    printf("msg.index = %" PRIu64 "\n", msg.index);
 
-                    if (msg.chunk_index >= hashes.len) {
+                    if (msg.index >= hashes.len) {
                         fprintf(stderr, "error: received chunk index is out of bounds\n");
                     } else {
 
@@ -1238,13 +1245,13 @@ int cmd_send(char** args, int args_len)
                         if (fd == -1) {
                             fprintf(stderr, "error: open: %s\n", strerror(errno));
                         } else {
-                            if (lseek(fd, msg.chunk_index * CHUNK_LEN, SEEK_SET) == -1) {
+                            if (lseek(fd, msg.index * CHUNK_LEN, SEEK_SET) == -1) {
                                 fprintf(stderr, "error: lseek: %s\n", strerror(errno));
                             } else {
                                 const u32 chunk_len = CHUNK_LEN;
                                 u8* chunk = malloc(chunk_len);
 
-                                for (u64 i = msg.chunk_index; i < hashes.len; i += 1) {
+                                for (u64 i = msg.index; i < hashes.len; i += 1) {
                                     u32 actual_len = 0;
                                     err = chunk_read(fd, chunk, chunk_len, &actual_len);
                                     if (err != NULL) {
