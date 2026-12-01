@@ -36,6 +36,24 @@ typedef int16_t  i16;
 typedef int32_t  i32;
 typedef int64_t  i64;
 
+typedef struct IpString {
+    char str[INET6_ADDRSTRLEN];
+} IpString;
+
+static
+IpString IpString_from(const struct addrinfo* addr)
+{
+    IpString self = {0};
+    const void* src =
+        addr->ai_family == AF_INET
+        ?
+        (void*)&((struct sockaddr_in*)addr->ai_addr)->sin_addr
+        :
+        (void*)&((struct sockaddr_in6*)addr->ai_addr)->sin6_addr;
+    inet_ntop(addr->ai_family, src, self.str, sizeof(self.str));
+    return self;
+}
+
 typedef struct TcpListener {
     int fd;
 } TcpListener;
@@ -64,24 +82,23 @@ Error tcp_listen(TcpListener* self, const char* address, int port)
         int fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (fd < 0) continue;
 
-        char ipstr[INET_ADDRSTRLEN] = {0};
-        inet_ntop(rp->ai_family, &((struct sockaddr_in*)rp->ai_addr)->sin_addr, ipstr, sizeof(ipstr));
+        IpString ip = IpString_from(rp);
 
         int opt = 1;
         if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
-            fprintf(stderr, "warning: tcp_listen (%s:%d): %s\n", ipstr, port, strerror(errno));
+            fprintf(stderr, "warning: tcp_listen (%s:%d): %s\n", ip.str, port, strerror(errno));
             close(fd);
             continue;
         }
 
         if (bind(fd, rp->ai_addr, rp->ai_addrlen) < 0) {
-            fprintf(stderr, "warning: tcp_listen (%s:%d): %s\n", ipstr, port, strerror(errno));
+            fprintf(stderr, "warning: tcp_listen (%s:%d): %s\n", ip.str, port, strerror(errno));
             close(fd);
             continue;
         }
 
         if (listen(fd, SOMAXCONN) < 0) {
-            fprintf(stderr, "warning: tcp_listen (%s:%d): %s\n", ipstr, port, strerror(errno));
+            fprintf(stderr, "warning: tcp_listen (%s:%d): %s\n", ip.str, port, strerror(errno));
             close(fd);
             continue;
         }
@@ -127,22 +144,19 @@ Error tcp_dial(TcpConnection* self, const char* address, int port, int timeout_m
         int fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (fd < 0) continue;
 
+        IpString ip = IpString_from(rp);
+
         // nonblocking BEFORE connect
         int flags = fcntl(fd, F_GETFL, 0);
         if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-            fprintf(stderr, "warning: tcp_dial: fcntl: %s\n", strerror(errno));
+            fprintf(stderr, "warning: tcp_dial (%s:%d): fcntl: %s\n", ip.str, port, strerror(errno));
             close(fd);
             continue;
         }
 
         int cr = connect(fd, rp->ai_addr, rp->ai_addrlen);
         if (cr < 0 && errno != EINPROGRESS) {
-            char ipstr[INET6_ADDRSTRLEN] = {0};
-            inet_ntop(rp->ai_family,
-                      rp->ai_family == AF_INET ? (void*)&((struct sockaddr_in*)rp->ai_addr)->sin_addr : (void*)&((struct sockaddr_in6*)rp->ai_addr)->sin6_addr,
-                      ipstr,
-                      sizeof(ipstr));
-            fprintf(stderr, "warning: tcp_dial (%s:%d): %s\n", ipstr, port, strerror(errno));
+            fprintf(stderr, "warning: tcp_dial (%s:%d): %s\n", ip.str, port, strerror(errno));
             close(fd);
             continue;
         }
@@ -156,12 +170,12 @@ Error tcp_dial(TcpConnection* self, const char* address, int port, int timeout_m
             } while (pr < 0 && errno == EINTR);
 
             if (pr < 0) {
-                fprintf(stderr, "warning: tcp_dial: poll: %s\n", strerror(errno));
+                fprintf(stderr, "warning: tcp_dial (%s:%d): poll: %s\n", ip.str, port, strerror(errno));
                 close(fd);
                 continue;
             }
             if (pr == 0) {
-                fprintf(stderr, "warning: tcp_dial: connect timeout after %d ms\n", timeout_ms);
+                fprintf(stderr, "warning: tcp_dial (%s:%d): connect timeout after %d ms\n", ip.str, port, timeout_ms);
                 close(fd);
                 continue;
             }
@@ -170,12 +184,12 @@ Error tcp_dial(TcpConnection* self, const char* address, int port, int timeout_m
             int err = 0;
             socklen_t len = sizeof(err);
             if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0) {
-                fprintf(stderr, "warning: tcp_dial: getsockopt: %s\n", strerror(errno));
+                fprintf(stderr, "warning: tcp_dial (%s:%d): getsockopt: %s\n", ip.str, port, strerror(errno));
                 close(fd);
                 continue;
             }
             if (err != 0) {
-                fprintf(stderr, "warning: tcp_dial: connect: %s\n", strerror(err));
+                fprintf(stderr, "warning: tcp_dial (%s:%d): connect: %s\n", ip.str, port, strerror(err));
                 close(fd);
                 continue;
             }
