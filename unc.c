@@ -796,10 +796,6 @@ Error file_sync(int fd, u64 size, const char* src, const char* dst)
         fprintf(stderr, "error: fsync: %s\n", strerror(errno));
         return strerror(errno);
     }
-    if (close(fd) == -1) {
-        fprintf(stderr, "error: close: %s\n", strerror(errno));
-        return strerror(errno);
-    }
     if (rename(src, dst) == -1) {
         fprintf(stderr, "error: rename: %s\n", strerror(errno));
         return strerror(errno);
@@ -954,44 +950,57 @@ int cmd_recv(char** args, int args_len)
 
         // 1. check for part
         struct stat st = {0};
-        if (stat(path_part, &st) == 0) {
+        if (stat(path_part, &st) == -1) {
+            if (errno != ENOENT) {
+                fprintf(stderr, "error: stat(part): %s\n", strerror(errno));
+                close(conn.fd);
+                close(listener.fd);
+                return 1;
+            }
+
+            // errno == ENOENT -> part does not exist
+
+            // 2. check for full
+            if (stat(path_full, &st) == -1) {
+                if (errno != ENOENT) {
+                    fprintf(stderr, "error: stat(full): %s\n", strerror(errno));
+                    close(conn.fd);
+                    close(listener.fd);
+                    return 1;
+                }
+
+                // errno == ENOENT -> full does not exist
+
+                // 3. part and full do not exist
+                resume = 1;
+                chunk_index = 0;
+            } else {
+                // full exists
+                err = hash_and_compare(path_full, msg_file, &chunk_index, &resume);
+                if (err != NULL) {
+                    fprintf(stderr, "error: hash_and_compare: %s\n", err);
+                    close(conn.fd);
+                    close(listener.fd);
+                    return 1;
+                }
+                if (resume) {
+                    // rename to part
+                    if (rename(path_full, path_part) == -1) {
+                        fprintf(stderr, "error: rename: %s\n", strerror(errno));
+                        close(conn.fd);
+                        close(listener.fd);
+                        return 1;
+                    }
+                }
+            }
+        } else {
+            // part exists
             err = hash_and_compare(path_part, msg_file, &chunk_index, &resume);
             if (err != NULL) {
                 fprintf(stderr, "error: hash_and_compare: %s\n", err);
                 close(conn.fd);
                 close(listener.fd);
                 return 1;
-            }
-        } else {
-            if (errno == ENOENT) {
-                // 2. check for full
-                if (stat(path_full, &st) == 0) {
-                    err = hash_and_compare(path_full, msg_file, &chunk_index, &resume);
-                    if (err != NULL) {
-                        fprintf(stderr, "error: hash_and_compare: %s\n", err);
-                        close(conn.fd);
-                        close(listener.fd);
-                        return 1;
-                    }
-                    if (resume) {
-                        if (rename(path_full, path_part) == -1) {
-                            fprintf(stderr, "error: rename: %s\n", strerror(errno));
-                            close(conn.fd);
-                            close(listener.fd);
-                            return 1;
-                        }
-                    }
-                } else {
-                    if (errno == ENOENT) {
-                        // 3. part and full do not exist
-                        resume = 1;
-                        chunk_index = 0;
-                    } else {
-                        fprintf(stderr, "error: stat(full): %s\n", strerror(errno));
-                    }
-                }
-            } else {
-                fprintf(stderr, "error: stat(part): %s\n", strerror(errno));
             }
         }
 
@@ -1006,6 +1015,8 @@ int cmd_recv(char** args, int args_len)
             Error err = tcp_send_all(conn.fd, buf, buf_len);
             if (err != NULL) {
                 fprintf(stderr, "error: tcp_send_all(done): %s\n", err);
+                close(conn.fd);
+                close(listener.fd);
                 return 1;
             }
         } else {
@@ -1024,6 +1035,8 @@ int cmd_recv(char** args, int args_len)
                 Error err = tcp_send_all(conn.fd, buf, buf_len);
                 if (err != NULL) {
                     fprintf(stderr, "error: tcp_send_all(resume): %s\n", err);
+                    close(conn.fd);
+                    close(listener.fd);
                     return 1;
                 }
             }
@@ -1064,6 +1077,8 @@ int cmd_recv(char** args, int args_len)
                 return 1;
             }
 
+            close(fd_part);
+
             printf("file was transfered\n");
 
             // send DONE
@@ -1074,7 +1089,12 @@ int cmd_recv(char** args, int args_len)
                 MsgHeader_serialize(header, buf, MsgHeader_len);
 
                 Error err = tcp_send_all(conn.fd, buf, buf_len);
-                if (err != NULL) fprintf(stderr, "error: tcp_send_all(done): %s\n", err);
+                if (err != NULL) {
+                    fprintf(stderr, "error: tcp_send_all(done): %s\n", err);
+                    close(conn.fd);
+                    close(listener.fd);
+                    return 1;
+                }
             }
         }
     }
