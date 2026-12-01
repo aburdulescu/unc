@@ -11,7 +11,6 @@
 #include <netdb.h>
 #include <arpa/inet.h>
 #include <unistd.h>
-#include <signal.h>
 #include <poll.h>
 #include <fcntl.h>
 
@@ -36,16 +35,6 @@ typedef int8_t   i8;
 typedef int16_t  i16;
 typedef int32_t  i32;
 typedef int64_t  i64;
-
-static
-volatile sig_atomic_t g_shutdown = 0;
-
-static
-void handle_signal(int signo)
-{
-    (void)signo;
-    g_shutdown = 1;
-}
 
 typedef struct TcpListener {
     int fd;
@@ -169,7 +158,7 @@ Error tcp_wait(int fd, short events)
         .events = events,
     };
 
-    while (!g_shutdown) {
+    while (1) {
         pfd.revents = 0;
         int rc = poll(&pfd, 1, -1);
         if (rc < 0) {
@@ -195,7 +184,7 @@ Error tcp_recv_all(int fd, void* buffer, size_t size)
     uint8_t* p = buffer;
     size_t remaining = size;
 
-    while (remaining > 0 && !g_shutdown) {
+    while (remaining > 0) {
         Error err = tcp_wait(fd, POLLIN);
         if (err != NULL) return err;
 
@@ -211,7 +200,7 @@ Error tcp_recv_all(int fd, void* buffer, size_t size)
         remaining -= (size_t)n;
     }
 
-    return g_shutdown ? "operation cancelled" : NULL;
+    return NULL;
 }
 
 static
@@ -220,7 +209,7 @@ Error tcp_send_all(int fd, const void* buffer, size_t size)
     const uint8_t* p = buffer;
     size_t remaining = size;
 
-    while (remaining > 0 && !g_shutdown) {
+    while (remaining > 0) {
         Error err = tcp_wait(fd, POLLOUT);
         if (err != NULL) return err;
 
@@ -236,7 +225,7 @@ Error tcp_send_all(int fd, const void* buffer, size_t size)
         remaining -= (size_t)n;
     }
 
-    return g_shutdown ? "operation cancelled" : NULL;
+    return NULL;
 }
 
 static
@@ -535,232 +524,234 @@ int cmd_recv(char** args, int args_len)
 
     printf("listening on %s:%d\n", address, port);
 
-    do {
-        TcpConnection conn = {.fd = -1};
-        int rc = tcp_accept(listener, &conn);
-        if (rc != 0) {
-            if (g_shutdown) break;
-            if (rc == EINTR) continue;
-            fprintf(stderr, "error: tcp_accept: %s\n", strerror(rc));
-            continue;
-        }
+    TcpConnection conn = {.fd = -1};
+    int rc = tcp_accept(listener, &conn);
+    if (rc != 0) {
+        fprintf(stderr, "error: tcp_accept: %s\n", strerror(rc));
+        close(listener.fd);
+        return 1;
+    }
 
-        err = tcp_set_nonblocking(conn.fd);
-        if (err != NULL) {
-            fprintf(stderr, "error: nonblocking: %s\n", err);
-            close(conn.fd);
-            continue;
-        }
+    err = tcp_set_nonblocking(conn.fd);
+    if (err != NULL) {
+        fprintf(stderr, "error: tcp_set_nonblocking: %s\n", err);
+        close(conn.fd);
+        close(listener.fd);
+        return 1;
+    }
 
-        const u32 header_buf_len = MsgHeader_len;
-        u8* header_buf = malloc(header_buf_len);
-        err = tcp_recv_all(conn.fd, header_buf, header_buf_len);
+    const u32 header_buf_len = MsgHeader_len;
+    u8* header_buf = malloc(header_buf_len);
+    err = tcp_recv_all(conn.fd, header_buf, header_buf_len);
+    if (err != NULL) {
+        fprintf(stderr, "error: tcp_recv_all(header): %s\n", err);
+        close(conn.fd);
+        close(listener.fd);
+        return 1;
+    }
+
+    MsgHeader header = MsgHeader_deserialize(header_buf, header_buf_len);
+    printf("header.msg = %u\n", header.msg);
+    printf("header.msg_len = %u\n", header.msg_len);
+
+    const u32 msg_buf_len = header.msg_len;
+    u8* msg_buf = malloc(msg_buf_len);
+    err = tcp_recv_all(conn.fd, msg_buf, msg_buf_len);
+    if (err != NULL) {
+        fprintf(stderr, "error: tcp_recv_all(msg): %s\n", err);
+        close(conn.fd);
+        close(listener.fd);
+        return 1;
+    }
+
+    if (header.msg != MSG_PUSH)  {
+        fprintf(stderr, "error: received unexpected msg: %d\n", header.msg);
+        close(conn.fd);
+        close(listener.fd);
+        return 1;
+    }
+
+    MsgPush msg = MsgPush_deserialize(msg_buf, msg_buf_len);
+
+    printf("msg.file_size = %" PRIu64 "\n", msg.file_size);
+    printf("msg.filename = %s\n", msg.filename);
+    printf("msg.hashes_len = %" PRIu32 "\n", msg.hashes_len);
+
+    char path_full[PATH_MAX];
+    snprintf(path_full, PATH_MAX, "%s/%s", files_dir, msg.filename);
+
+    char path_part[PATH_MAX];
+    snprintf(path_part, PATH_MAX, "%s/%s.unc", files_dir, msg.filename);
+
+    // short:
+    // use part if exists -> otherwise, use full if exists -> otherwise, transfer from scratch
+    //
+    // long:
+    // sender sends: PUSH{file_name, file_size, file_hashes[N]}
+    // receiver:
+    // 1. check for part -> hash it -> if complete send DONE -> else, send back index of 1st diff chunk(K) -> RESUME{K}
+    // 2. check for full -> hash it -> if complete send DONE -> else, rename to part, send back index of 1st diff chunk(K) -> RESUME{K}
+    // 3. part and full not exist -> RESUME{0}
+    // 4. if RESUME was sent -> recv chunks -> write to part -> rename(part, target) -> send DONE
+    //
+    // NOTES:
+    // - append only, always write from first different chunk
+
+    struct stat st = {0};
+    if (stat(path_part, &st) == 0) {
+        // 1. part exists
+
+        Hashes hashes = hashes_init(10);
+        Error err = hash_file(path_part, &hashes);
         if (err != NULL) {
-            fprintf(stderr, "error: recv: %s\n", err);
+            fprintf(stderr, "error: hash_file: %s\n", err);
         } else {
-            MsgHeader header = MsgHeader_deserialize(header_buf, header_buf_len);
-            printf("header.msg = %u\n", header.msg);
-            printf("header.msg_len = %u\n", header.msg_len);
+            printf("hashes.len = %u\n", hashes.len);
 
-            const u32 msg_buf_len = header.msg_len;
-            u8* msg_buf = malloc(msg_buf_len);
-            err = tcp_recv_all(conn.fd, msg_buf, msg_buf_len);
-            if (err != NULL) {
-                fprintf(stderr, "error: recv: %s\n", err);
+            int same = 1;
+            u64 chunk_index = 0;
+            {
+                const u32 min_len = (hashes.len < msg.hashes_len) ? hashes.len : msg.hashes_len;
+                for (u64 i = 0; i < min_len; i += 1) {
+                    if (hashes.ptr[i] != msg.hashes[i]) {
+                        chunk_index = i;
+                        same = 0;
+                        break;
+                    }
+                }
+            }
+
+            if (same) {
+                // send DONE
+
+                const u32 buf_len = MsgHeader_len;
+                u8* buf = malloc(buf_len);
+                const MsgHeader header = { .msg = MSG_DONE, .msg_len = 0 };
+                MsgHeader_serialize(header, buf, MsgHeader_len);
+
+                Error err = tcp_send_all(conn.fd, buf, buf_len);
+                if (err != NULL) fprintf(stderr, "error: tcp_send_all(done): %s\n", err);
+
             } else {
-                switch (header.msg) {
-                case MSG_PUSH:
-                {
-                    MsgPush msg = MsgPush_deserialize(msg_buf, msg_buf_len);
+                // send RESUME(chunk_index)
 
-                    printf("msg.file_size = %" PRIu64 "\n", msg.file_size);
-                    printf("msg.filename = %s\n", msg.filename);
-                    printf("msg.hashes_len = %" PRIu32 "\n", msg.hashes_len);
+                const u32 msg_len = MsgResume_len;
+                const u32 buf_len = MsgHeader_len + msg_len;
+                u8* buf = malloc(buf_len);
 
-                    char path_full[PATH_MAX];
-                    snprintf(path_full, PATH_MAX, "%s/%s", files_dir, msg.filename);
+                const MsgHeader header = { .msg = MSG_RESUME, .msg_len = msg_len };
+                const MsgResume msg = { .chunk_index = chunk_index };
 
-                    char path_part[PATH_MAX];
-                    snprintf(path_part, PATH_MAX, "%s/%s.unc", files_dir, msg.filename);
+                MsgHeader_serialize(header, buf, MsgHeader_len);
+                MsgResume_serialize(msg, buf + MsgHeader_len, msg_len);
 
-                    // short: use part if exists -> otherwise, use full if exists -> otherwise, transfer from scratch
-                    //
-                    // long:
-                    // sender sends: PUSH{file_name, file_size, file_hashes[N]}
-                    // receiver:
-                    // 1. check for part -> hash it -> if complete send DONE -> else, send back index of 1st diff chunk(K) -> RESUME{K}
-                    // 2. check for full -> hash it -> if complete send DONE -> else, rename to part, send back index of 1st diff chunk(K) -> RESUME{K}
-                    // 3. part and full not exist -> RESUME{0}
-                    // 4. if RESUME was sent -> recv chunks -> write to part -> rename(part, target) -> send DONE
-                    //
-                    // NOTES:
-                    // - append only, always write from first different chunk
+                Error err = tcp_send_all(conn.fd, buf, buf_len);
+                if (err != NULL) fprintf(stderr, "error: tcp_send_all(resume): %s\n", err);
 
-                    struct stat st = {0};
-                    if (stat(path_part, &st) == 0) {
-                        // 1. part exists
+            }
 
-                        Hashes hashes = hashes_init(10);
-                        Error err = hash_file(path_part, &hashes);
-                        if (err != NULL) {
-                            fprintf(stderr, "error: hash_file: %s\n", err);
-                        } else {
-                            printf("hashes.len = %u\n", hashes.len);
+        }
 
-                            int same = 1;
-                            u64 chunk_index = 0;
-                            {
-                                const u32 min_len = (hashes.len < msg.hashes_len) ? hashes.len : msg.hashes_len;
-                                for (u64 i = 0; i < min_len; i += 1) {
-                                    if (hashes.ptr[i] != msg.hashes[i]) {
-                                        chunk_index = i;
-                                        same = 0;
-                                        break;
-                                    }
-                                }
+    } else {
+
+        if (errno == ENOENT) {
+            // part does not exist
+
+            if (stat(path_full, &st) == 0) {
+                // 2. full exists
+
+                Hashes hashes = hashes_init(10);
+                Error err = hash_file(path_full, &hashes);
+                if (err != NULL) {
+                    fprintf(stderr, "error: hash_file: %s\n", err);
+                } else {
+                    printf("hashes.len = %u\n", hashes.len);
+
+                    int same = 1;
+                    u64 chunk_index = 0;
+                    {
+                        const u32 min_len = (hashes.len < msg.hashes_len) ? hashes.len : msg.hashes_len;
+                        for (u64 i = 0; i < min_len; i += 1) {
+                            if (hashes.ptr[i] != msg.hashes[i]) {
+                                chunk_index = i;
+                                same = 0;
+                                break;
                             }
-
-                            if (same) {
-                                // send DONE
-
-                                const u32 buf_len = MsgHeader_len;
-                                u8* buf = malloc(buf_len);
-                                const MsgHeader header = { .msg = MSG_DONE, .msg_len = 0 };
-                                MsgHeader_serialize(header, buf, MsgHeader_len);
-
-                                Error err = tcp_send_all(conn.fd, buf, buf_len);
-                                if (err != NULL) fprintf(stderr, "error: tcp_send_all: %s\n", err);
-
-                            } else {
-                                // send RESUME(chunk_index)
-
-                                const u32 msg_len = MsgResume_len;
-                                const u32 buf_len = MsgHeader_len + msg_len;
-                                u8* buf = malloc(buf_len);
-
-                                const MsgHeader header = { .msg = MSG_RESUME, .msg_len = msg_len };
-                                const MsgResume msg = { .chunk_index = chunk_index };
-
-                                MsgHeader_serialize(header, buf, MsgHeader_len);
-                                MsgResume_serialize(msg, buf + MsgHeader_len, msg_len);
-
-                                Error err = tcp_send_all(conn.fd, buf, buf_len);
-                                if (err != NULL) fprintf(stderr, "error: tcp_send_all: %s\n", err);
-
-                            }
-
                         }
+                    }
+
+                    if (same) {
+                        // send DONE
+
+                        const u32 buf_len = MsgHeader_len;
+                        u8* buf = malloc(buf_len);
+                        const MsgHeader header = { .msg = MSG_DONE, .msg_len = 0 };
+                        MsgHeader_serialize(header, buf, MsgHeader_len);
+
+                        Error err = tcp_send_all(conn.fd, buf, buf_len);
+                        if (err != NULL) fprintf(stderr, "error: tcp_send_all(done): %s\n", err);
 
                     } else {
 
-                        if (errno == ENOENT) {
-                            // part does not exist
-
-                            if (stat(path_full, &st) == 0) {
-                                // 2. full exists
-
-                                Hashes hashes = hashes_init(10);
-                                Error err = hash_file(path_full, &hashes);
-                                if (err != NULL) {
-                                    fprintf(stderr, "error: hash_file: %s\n", err);
-                                } else {
-                                    printf("hashes.len = %u\n", hashes.len);
-
-                                    int same = 1;
-                                    u64 chunk_index = 0;
-                                    {
-                                        const u32 min_len = (hashes.len < msg.hashes_len) ? hashes.len : msg.hashes_len;
-                                        for (u64 i = 0; i < min_len; i += 1) {
-                                            if (hashes.ptr[i] != msg.hashes[i]) {
-                                                chunk_index = i;
-                                                same = 0;
-                                                break;
-                                            }
-                                        }
-                                    }
-
-                                    if (same) {
-                                        // send DONE
-
-                                        const u32 buf_len = MsgHeader_len;
-                                        u8* buf = malloc(buf_len);
-                                        const MsgHeader header = { .msg = MSG_DONE, .msg_len = 0 };
-                                        MsgHeader_serialize(header, buf, MsgHeader_len);
-
-                                        Error err = tcp_send_all(conn.fd, buf, buf_len);
-                                        if (err != NULL) fprintf(stderr, "error: tcp_send_all: %s\n", err);
-
-                                    } else {
-
-                                        if (rename(path_full, path_part) == -1) {
-                                            fprintf(stderr, "error: rename: %s\n", strerror(errno));
-                                        } else {
-                                            // send RESUME(chunk_index)
-
-                                            const u32 msg_len = MsgResume_len;
-                                            const u32 buf_len = MsgHeader_len + msg_len;
-                                            u8* buf = malloc(buf_len);
-
-                                            const MsgHeader header = { .msg = MSG_RESUME, .msg_len = msg_len };
-                                            const MsgResume msg = { .chunk_index = chunk_index };
-
-                                            MsgHeader_serialize(header, buf, MsgHeader_len);
-                                            MsgResume_serialize(msg, buf + MsgHeader_len, msg_len);
-
-                                            Error err = tcp_send_all(conn.fd, buf, buf_len);
-                                            if (err != NULL) fprintf(stderr, "error: tcp_send_all: %s\n", err);
-                                        }
-
-                                    }
-                                }
-
-                            } else {
-
-                                if (errno == ENOENT) {
-                                    // 3. part and full do not exist
-
-                                    // send RESUME(0)
-
-                                    const u32 msg_len = MsgResume_len;
-                                    const u32 buf_len = MsgHeader_len + msg_len;
-                                    u8* buf = malloc(buf_len);
-
-                                    const MsgHeader header = { .msg = MSG_RESUME, .msg_len = msg_len };
-                                    const MsgResume msg = { .chunk_index = 0 };
-
-                                    MsgHeader_serialize(header, buf, MsgHeader_len);
-                                    MsgResume_serialize(msg, buf + MsgHeader_len, msg_len);
-
-                                    Error err = tcp_send_all(conn.fd, buf, buf_len);
-                                    if (err != NULL) fprintf(stderr, "error: tcp_send_all: %s\n", err);
-
-                                } else {
-                                    fprintf(stderr, "error: stat: %s\n", strerror(errno));
-                                }
-
-                            }
-
+                        if (rename(path_full, path_part) == -1) {
+                            fprintf(stderr, "error: rename: %s\n", strerror(errno));
                         } else {
-                            fprintf(stderr, "error: stat: %s\n", strerror(errno));
+                            // send RESUME(chunk_index)
+
+                            const u32 msg_len = MsgResume_len;
+                            const u32 buf_len = MsgHeader_len + msg_len;
+                            u8* buf = malloc(buf_len);
+
+                            const MsgHeader header = { .msg = MSG_RESUME, .msg_len = msg_len };
+                            const MsgResume msg = { .chunk_index = chunk_index };
+
+                            MsgHeader_serialize(header, buf, MsgHeader_len);
+                            MsgResume_serialize(msg, buf + MsgHeader_len, msg_len);
+
+                            Error err = tcp_send_all(conn.fd, buf, buf_len);
+                            if (err != NULL) fprintf(stderr, "error: tcp_send_all(resume): %s\n", err);
                         }
 
                     }
-
-                    // TODO:
-                    // 4. if RESUME was sent -> recv chunks -> write to part -> rename(part, target) -> send DONE
-
-                } break;
-                default:
-                {
-                    fprintf(stderr, "error: unexpected msg: %u\n", header.msg);
-                } break;
                 }
+
+            } else {
+
+                if (errno == ENOENT) {
+                    // 3. part and full do not exist
+
+                    // send RESUME(0)
+
+                    const u32 msg_len = MsgResume_len;
+                    const u32 buf_len = MsgHeader_len + msg_len;
+                    u8* buf = malloc(buf_len);
+
+                    const MsgHeader header = { .msg = MSG_RESUME, .msg_len = msg_len };
+                    const MsgResume msg = { .chunk_index = 0 };
+
+                    MsgHeader_serialize(header, buf, MsgHeader_len);
+                    MsgResume_serialize(msg, buf + MsgHeader_len, msg_len);
+
+                    Error err = tcp_send_all(conn.fd, buf, buf_len);
+                    if (err != NULL) fprintf(stderr, "error: tcp_send_all(resume): %s\n", err);
+
+                } else {
+                    fprintf(stderr, "error: stat(full): %s\n", strerror(errno));
+                }
+
             }
+
+        } else {
+            fprintf(stderr, "error: stat(part): %s\n", strerror(errno));
         }
 
-        close(conn.fd);
-    } while (0);
+    }
 
+    // TODO:
+    // 4. if RESUME was sent -> recv chunks -> write to part -> rename(part, target) -> send DONE
+
+    // cleanup
+    close(conn.fd);
     close(listener.fd);
 
     return 0;
@@ -848,7 +839,7 @@ int cmd_send(char** args, int args_len)
         u8* header_buf = malloc(header_buf_len);
         Error err = tcp_recv_all(conn.fd, header_buf, header_buf_len);
         if (err != NULL) {
-            fprintf(stderr, "error: recv: %s\n", err);
+            fprintf(stderr, "error: tcp_recv_all: %s\n", err);
         } else {
             MsgHeader header = MsgHeader_deserialize(header_buf, header_buf_len);
             printf("header.msg = %u\n", header.msg);
@@ -866,7 +857,7 @@ int cmd_send(char** args, int args_len)
                 u8* msg_buf = malloc(msg_buf_len);
                 err = tcp_recv_all(conn.fd, msg_buf, msg_buf_len);
                 if (err != NULL) {
-                    fprintf(stderr, "error: recv: %s\n", err);
+                    fprintf(stderr, "error: tcp_recv_all(resume): %s\n", err);
                 } else {
                     MsgResume msg = MsgResume_deserialize(msg_buf, msg_buf_len);
 
@@ -893,16 +884,6 @@ int main(int argc, char** argv)
 
     if (args_len < 1) {
         fprintf(stderr, "error: need subcommand\n");
-        return 1;
-    }
-
-    struct sigaction sa = {0};
-    sa.sa_handler = handle_signal;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
-
-    if (sigaction(SIGINT, &sa, NULL) < 0 || sigaction(SIGTERM, &sa, NULL) < 0) {
-        fprintf(stderr, "error: sigaction: %s\n", strerror(errno));
         return 1;
     }
 
