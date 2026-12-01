@@ -604,7 +604,7 @@ void hashes_append(Hashes* self, u64 v)
     self->len += 1;
 }
 
-#define CHUNK_LEN 512 * 1024
+#define CHUNK_LEN (512 * 1024)
 
 static
 Error hash_file(const char* filepath, Hashes* hashes)
@@ -827,7 +827,7 @@ int cmd_recv(char** args, int args_len)
         snprintf(path_full, PATH_MAX, "%s/%s", files_dir, msg_file.name);
 
         char path_part[PATH_MAX];
-        snprintf(path_part, PATH_MAX, "%s/%s.unc", files_dir, msg_file.name);
+        snprintf(path_part, PATH_MAX, "%s/%s.part", files_dir, msg_file.name);
 
         // short:
         // use part if exists -> otherwise, use full if exists -> otherwise, transfer from scratch
