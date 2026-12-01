@@ -1,8 +1,7 @@
 Transfer files.
 
-unc serve DIRPATH
-unc push FILEPATH
-unc pull FILEPATH
+unc recv DIRPATH
+unc send FILEPATH
 
 Build:
 

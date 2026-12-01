@@ -515,10 +515,10 @@ const char* filepath_base(const char* path)
 }
 
 static
-int cmd_serve(char** args, int args_len)
+int cmd_recv(char** args, int args_len)
 {
     if (args_len < 2) {
-        fprintf(stderr, "usage: unc serve DIRPATH\n");
+        fprintf(stderr, "usage: unc recv DIRPATH\n");
         return 1;
     }
     const char* files_dir = args[1];
@@ -533,9 +533,9 @@ int cmd_serve(char** args, int args_len)
         return 1;
     }
 
-    printf("tcp listener on %s:%d\n", address, port);
+    printf("listening on %s:%d\n", address, port);
 
-    while (!g_shutdown) {
+    do {
         TcpConnection conn = {.fd = -1};
         int rc = tcp_accept(listener, &conn);
         if (rc != 0) {
@@ -586,8 +586,8 @@ int cmd_serve(char** args, int args_len)
                     // short: use part if exists -> otherwise, use full if exists -> otherwise, transfer from scratch
                     //
                     // long:
-                    // client sends: PUSH{file_name, file_size, file_hashes[N]}
-                    // server:
+                    // sender sends: PUSH{file_name, file_size, file_hashes[N]}
+                    // receiver:
                     // 1. check for part -> hash it -> if complete send DONE -> else, send back index of 1st diff chunk(K) -> RESUME{K}
                     // 2. check for full -> hash it -> if complete send DONE -> else, rename to part, send back index of 1st diff chunk(K) -> RESUME{K}
                     // 3. part and full not exist -> RESUME{0}
@@ -759,9 +759,7 @@ int cmd_serve(char** args, int args_len)
         }
 
         close(conn.fd);
-    }
-
-    printf("tcp listener stopped\n");
+    } while (0);
 
     close(listener.fd);
 
@@ -769,10 +767,10 @@ int cmd_serve(char** args, int args_len)
 }
 
 static
-int cmd_push(char** args, int args_len)
+int cmd_send(char** args, int args_len)
 {
     if (args_len < 2) {
-        fprintf(stderr, "usage: unc push FILEPATH\n");
+        fprintf(stderr, "usage: unc send FILEPATH\n");
         return 1;
     }
     const char* filepath = args[1];
@@ -788,7 +786,7 @@ int cmd_push(char** args, int args_len)
 
     TcpConnection conn = {.fd = -1};
 
-    // connect to server
+    // connect to receiver
     {
         const int port = 10224;
 
@@ -888,14 +886,6 @@ int cmd_push(char** args, int args_len)
     return 0;
 }
 
-static
-int cmd_pull(char** args, int args_len)
-{
-    (void)args;
-    (void)args_len;
-    return 0;
-}
-
 int main(int argc, char** argv)
 {
     const int args_len = argc - 1;
@@ -917,9 +907,8 @@ int main(int argc, char** argv)
     }
 
     const char* cmd = args[0];
-    if (strcmp(cmd, "serve") == 0) return cmd_serve(args, args_len);
-    else if (strcmp(cmd, "push") == 0) return cmd_push(args, args_len);
-    else if (strcmp(cmd, "pull") == 0) return cmd_pull(args, args_len);
+    if (strcmp(cmd, "recv") == 0) return cmd_recv(args, args_len);
+    else if (strcmp(cmd, "send") == 0) return cmd_send(args, args_len);
     else {
         fprintf(stderr, "error: unknown subcommand '%s'\n", cmd);
         return 1;
@@ -927,6 +916,3 @@ int main(int argc, char** argv)
 
     return 0;
 }
-
-// TODOs:
-// - add MSG_ERROR because client/server need to know when the other failed and why
