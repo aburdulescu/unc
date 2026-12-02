@@ -1110,8 +1110,8 @@ int cmd_recv(char** args, int args_len)
                 return 1;
             }
 
-            const u32 msg_chunk_len = MsgChunk_len(msg_file.chunk_len);
-            Buffer msg_chunk_buf = { .len = msg_chunk_len, .ptr = malloc(msg_chunk_len) };
+            const u32 msg_chunk_len_max = MsgChunk_len(msg_file.chunk_len);
+            u8* msg_chunk_buf_ptr = malloc(msg_chunk_len_max);
 
             err = NULL;
             for (u64 i = result.index; i < msg_file.hashes_len; i += 1) {
@@ -1137,6 +1137,13 @@ int cmd_recv(char** args, int args_len)
                     break;
                 }
 
+                if (header.msg_len > msg_chunk_len_max) {
+                    fprintf(stderr, "error: chunk frame too big: %" PRIu32 " > %" PRIu32 "\n", header.msg_len, msg_chunk_len_max);
+                    err = "chunk frame too big";
+                    break;
+                }
+
+                Buffer msg_chunk_buf = { .len = header.msg_len, .ptr = msg_chunk_buf_ptr };
                 err = tcp_recv_all(conn.fd, msg_chunk_buf.ptr, msg_chunk_buf.len);
                 if (err != NULL) {
                     fprintf(stderr, "error: tcp_recv_all(msg): %s\n", err);
