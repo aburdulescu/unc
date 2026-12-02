@@ -408,6 +408,8 @@ void buffer_put(Buffer* self, u8* v, u32 n)
     if (self->err != NULL) return;
     if (self->len < n) { self->err = "length too small"; return; }
     memcpy(self->ptr, v, n);
+    self->ptr += n;
+    self->len -= n;
 }
 
 static const u32 UNC_PROTOCOL_VERSION = 1;
@@ -615,11 +617,14 @@ static
 Error send_Msg(TcpConnection conn, MsgType msg)
 {
     const u32 buf_len = MsgHeader_len;
-    Buffer buf = { .len = buf_len, .ptr = malloc(buf_len) };
-    const MsgHeader header = { .msg = msg, .msg_len = 0 };
-    MsgHeader_serialize(header, &buf);
-    if (buf.err != NULL) return buf.err;
-    return tcp_send_all(conn.fd, buf.ptr, buf.len);
+    u8* buf_ptr = malloc(buf_len);
+    {
+        Buffer buf = { .len = buf_len, .ptr = buf_ptr };
+        const MsgHeader header = { .msg = msg, .msg_len = 0 };
+        MsgHeader_serialize(header, &buf);
+        if (buf.err != NULL) return buf.err;
+    }
+    return tcp_send_all(conn.fd, buf_ptr, buf_len);
 }
 
 static
@@ -627,12 +632,15 @@ Error send_MsgHandshake(TcpConnection conn, MsgHandshake msg)
 {
     const u32 msg_len = MsgHandshake_len;
     const u32 buf_len = MsgHeader_len + msg_len;
-    Buffer buf = { .len = buf_len, .ptr = malloc(buf_len) };
-    const MsgHeader header = { .msg = MSG_TYPE_HANDSHAKE, .msg_len = msg_len };
-    MsgHeader_serialize(header, &buf);
-    MsgHandshake_serialize(msg, &buf);
-    if (buf.err != NULL) return buf.err;
-    return tcp_send_all(conn.fd, buf.ptr, buf.len);
+    u8* buf_ptr = malloc(buf_len);
+    {
+        Buffer buf = { .len = buf_len, .ptr = buf_ptr };
+        const MsgHeader header = { .msg = MSG_TYPE_HANDSHAKE, .msg_len = msg_len };
+        MsgHeader_serialize(header, &buf);
+        MsgHandshake_serialize(msg, &buf);
+        if (buf.err != NULL) return buf.err;
+    }
+    return tcp_send_all(conn.fd, buf_ptr, buf_len);
 }
 
 static
@@ -640,12 +648,15 @@ Error send_MsgResume(TcpConnection conn, MsgResume msg)
 {
     const u32 msg_len = MsgResume_len;
     const u32 buf_len = MsgHeader_len + msg_len;
-    Buffer buf = { .len = buf_len, .ptr = malloc(buf_len) };
-    const MsgHeader header = { .msg = MSG_TYPE_RESUME, .msg_len = msg_len };
-    MsgHeader_serialize(header, &buf);
-    if (buf.err != NULL) return buf.err;
-    MsgResume_serialize(msg, buf.ptr + MsgHeader_len, msg_len);
-    return tcp_send_all(conn.fd, buf.ptr, buf.len);
+    u8* buf_ptr = malloc(buf_len);
+    {
+        Buffer buf = { .len = buf_len, .ptr = buf_ptr };
+        const MsgHeader header = { .msg = MSG_TYPE_RESUME, .msg_len = msg_len };
+        MsgHeader_serialize(header, &buf);
+        if (buf.err != NULL) return buf.err;
+        MsgResume_serialize(msg, buf.ptr, buf.len);
+    }
+    return tcp_send_all(conn.fd, buf_ptr, buf_len);
 }
 
 static
@@ -653,12 +664,15 @@ Error send_MsgChunk(TcpConnection conn, MsgChunk msg)
 {
     const u32 msg_len = MsgChunk_len(msg.len);
     const u32 buf_len = MsgHeader_len + msg_len;
-    Buffer buf = { .len = buf_len, .ptr = malloc(buf_len) };
-    const MsgHeader header = { .msg = MSG_TYPE_CHUNK, .msg_len = msg_len };
-    MsgHeader_serialize(header, &buf);
-    if (buf.err != NULL) return buf.err;
-    MsgChunk_serialize(msg, buf.ptr + MsgHeader_len, msg_len);
-    return tcp_send_all(conn.fd, buf.ptr, buf.len);
+    u8* buf_ptr = malloc(buf_len);
+    {
+        Buffer buf = { .len = buf_len, .ptr = buf_ptr };
+        const MsgHeader header = { .msg = MSG_TYPE_CHUNK, .msg_len = msg_len };
+        MsgHeader_serialize(header, &buf);
+        if (buf.err != NULL) return buf.err;
+        MsgChunk_serialize(msg, buf.ptr, buf.len);
+    }
+    return tcp_send_all(conn.fd, buf_ptr, buf_len);
 }
 
 static
@@ -666,12 +680,15 @@ Error send_MsgFile(TcpConnection conn, MsgFile msg)
 {
     const u32 msg_len = MsgFile_len(msg.name_len, msg.hashes_len);
     const u32 buf_len = MsgHeader_len + msg_len;
-    Buffer buf = { .len = buf_len, .ptr = malloc(buf_len) };
-    const MsgHeader header = { .msg = MSG_TYPE_FILE, .msg_len = msg_len };
-    MsgHeader_serialize(header, &buf);
-    MsgFile_serialize(msg, &buf);
-    if (buf.err != NULL) return buf.err;
-    return tcp_send_all(conn.fd, buf.ptr, buf.len);
+    u8* buf_ptr = malloc(buf_len);
+    {
+        Buffer buf = { .len = buf_len, .ptr = buf_ptr };
+        const MsgHeader header = { .msg = MSG_TYPE_FILE, .msg_len = msg_len };
+        MsgHeader_serialize(header, &buf);
+        MsgFile_serialize(msg, &buf);
+        if (buf.err != NULL) return buf.err;
+    }
+    return tcp_send_all(conn.fd, buf_ptr, buf_len);
 }
 
 typedef struct Hashes {
