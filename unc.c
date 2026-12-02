@@ -17,6 +17,16 @@
 #define XXH_INLINE_ALL
 #include "xxhash.h"
 
+typedef const char* Error;
+typedef uint8_t  u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int8_t   i8;
+typedef int16_t  i16;
+typedef int32_t  i32;
+typedef int64_t  i64;
+
 static
 void unc_assert_fail(const char *expr, const char *file, int line, const char *func)
 {
@@ -27,16 +37,7 @@ void unc_assert_fail(const char *expr, const char *file, int line, const char *f
 #define unc_assert(x) ((void)((x) || (unc_assert_fail(#x, __FILE__, __LINE__, __func__), 0)))
 
 #define UNC_PATH_MAX 4096
-
-typedef const char* Error;
-typedef uint8_t  u8;
-typedef uint16_t u16;
-typedef uint32_t u32;
-typedef uint64_t u64;
-typedef int8_t   i8;
-typedef int16_t  i16;
-typedef int32_t  i32;
-typedef int64_t  i64;
+#define UNC_NAME_MAX 255
 
 static const u32 UNC_PROTOCOL_VERSION = 1;
 
@@ -525,11 +526,15 @@ Error MsgFile_deserialize(MsgFile* self, Buffer b)
 {
     self->size = buffer_u64_get(&b);
     self->chunk_len = buffer_u32_get(&b);
+
     self->name_len = buffer_u32_get(&b);
+    if (self->name_len == 0 || self->name_len > UNC_NAME_MAX + 1) return "bad name_len";
     self->name = malloc(self->name_len);
     buffer_get_cpy(&b, (u8*)self->name, self->name_len);
 
     self->hashes_len = buffer_u32_get(&b);
+    if (self->hashes_len > b.len / sizeof(u64)) return "bad hashes_len";
+
     self->hashes = malloc(sizeof(u64) * self->hashes_len);
     for (u64 i = 0; i < self->hashes_len; i += 1) {
         self->hashes[i] = buffer_u64_get(&b);
@@ -792,6 +797,21 @@ const char* filepath_base(const char* path)
     return slash != NULL ? slash + 1 : path;
 }
 
+static
+Error filename_validate(const char* name, u32 name_len)
+{
+    if (name_len == 0) return "empty filename";
+    if (name_len > UNC_NAME_MAX) return "filename too long";
+    if (name[name_len - 1] != '\0') return "filename not null-terminated";
+    if (name[0] == '\0') return "empty filename";
+    if (name[0] == '/') return "absolute path";
+    if (strchr(name, '/') != NULL) return "filename contains '/'";
+    if (strchr(name, '\\') != NULL) return "filename contains '\\'";
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return "filename is '.' or '..'";
+    if (strlen(name) != name_len - 1) return "filename has embedded '\\0'";
+    return NULL;
+}
+
 typedef struct HashResult {
     int resume;
     u64 index;
@@ -858,6 +878,22 @@ int cmd_recv(char** args, int args_len)
         return 1;
     }
     const char* files_dir = args[1];
+
+    if (strlen(files_dir) >= UNC_PATH_MAX - 256) {   // leave room for name + ".part"
+        fprintf(stderr, "error: DIRPATH too long\n");
+        return 1;
+    }
+    {
+        struct stat st = {0};
+        if (stat(files_dir, &st) == -1) {
+            fprintf(stderr, "error: stat(DIRPATH): %s\n", strerror(errno));
+            return 1;
+        }
+        if (!S_ISDIR(st.st_mode)) {
+            fprintf(stderr, "error: DIRPATH is not a directory\n");
+            return 1;
+        }
+    }
 
     const char* address = "0.0.0.0";
     const int port = 10224;
@@ -999,13 +1035,33 @@ int cmd_recv(char** args, int args_len)
         printf("msg_file.name = %s\n", msg_file.name);
         printf("msg_file.hashes_len = %" PRIu32 "\n", msg_file.hashes_len);
 
+        err = filename_validate(msg_file.name, msg_file.name_len);
+        if (err != NULL) {
+            fprintf(stderr, "error: invalid filename: %s\n", err);
+            close(conn.fd);
+            close(listener.fd);
+            return 1;
+        }
+
         u8* chunk = malloc(msg_file.chunk_len);
 
         char path_full[UNC_PATH_MAX];
-        snprintf(path_full, UNC_PATH_MAX, "%s/%s", files_dir, msg_file.name);
+        int n = snprintf(path_full, sizeof(path_full), "%s/%s", files_dir, msg_file.name);
+        if (n < 0 || (size_t)n >= sizeof(path_full)) {
+            fprintf(stderr, "error: path_full too long\n");
+            close(conn.fd);
+            close(listener.fd);
+            return 1;
+        }
 
         char path_part[UNC_PATH_MAX];
-        snprintf(path_part, UNC_PATH_MAX, "%s/%s.part", files_dir, msg_file.name);
+        n = snprintf(path_part, sizeof(path_part), "%s/%s.part", files_dir, msg_file.name);
+        if (n < 0 || (size_t)n >= sizeof(path_part)) {
+            fprintf(stderr, "error: path_part too long\n");
+            close(conn.fd);
+            close(listener.fd);
+            return 1;
+        }
 
         // short:
         // use part if exists -> otherwise, use full if exists -> otherwise, transfer from scratch
@@ -1332,9 +1388,11 @@ int cmd_send(char** args, int args_len)
     // TODO: take from args
     const char* receiver_address = "127.0.0.1";
     const int receiver_port = 10224;
+    const u32 num_files = 1;
+
+    // sensible defaults
     const u32 chunk_len = 512 * 1024;
     const u32 connect_timeout_ms = 1000;
-    const u32 num_files = 1;
 
     if (args_len < 2) {
         fprintf(stderr, "usage: unc send FILEPATH\n");
@@ -1393,6 +1451,13 @@ int cmd_send(char** args, int args_len)
         char* name = strdup(filepath_base(filepath));
         const u32 name_len = strlen(name) + 1;
 
+        Error err = filename_validate(name, name_len);
+        if (err != NULL) {
+            close(conn.fd);
+            fprintf(stderr, "error: filename_validate: %s\n", err);
+            return 1;
+        }
+
         const MsgFile msg = {
             .size = st.st_size,
             .chunk_len = chunk_len,
@@ -1402,7 +1467,7 @@ int cmd_send(char** args, int args_len)
             .hashes = hashes.ptr,
         };
 
-        Error err = send_MsgFile(conn, msg);
+        err = send_MsgFile(conn, msg);
         if (err != NULL) {
             close(conn.fd);
             fprintf(stderr, "error: send_MsgFile: %s\n", err);
