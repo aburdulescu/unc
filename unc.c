@@ -412,6 +412,16 @@ void buffer_put(Buffer* self, u8* v, u32 n)
     self->len -= n;
 }
 
+static
+void buffer_get(Buffer* self, u8* v, u32 n)
+{
+    if (self->err != NULL) return;
+    if (self->len < n) { self->err = "length too small"; return; }
+    memcpy(v, self->ptr, n);
+    self->ptr += n;
+    self->len -= n;
+}
+
 static const u32 UNC_PROTOCOL_VERSION = 1;
 
 typedef enum MsgType {
@@ -499,40 +509,21 @@ void MsgFile_serialize(MsgFile self, Buffer* b)
 }
 
 static
-MsgFile MsgFile_deserialize(const u8* b, u32 n)
+Error MsgFile_deserialize(MsgFile* self, Buffer b)
 {
-    unc_assert(n >= sizeof(u64) + 2 * sizeof(u32));
+    self->size = buffer_u64_get(&b);
 
-    MsgFile self = {0};
+    self->name_len = buffer_u32_get(&b);
+    self->name = malloc(self->name_len);
+    buffer_get(&b, (u8*)self->name, self->name_len);
 
-    self.size = le_u64_get(b);
-    b += sizeof(u64);
-    n -= sizeof(u64);
-
-    self.name_len = le_u32_get(b);
-    b += sizeof(u32);
-    n -= sizeof(u32);
-
-    unc_assert(n >= self.name_len);
-
-    self.name = malloc(self.name_len);
-    memcpy(self.name, b, self.name_len);
-    b += self.name_len;
-    n -= self.name_len;
-
-    self.hashes_len = le_u32_get(b);
-    b += sizeof(u32);
-    n -= sizeof(u32);
-
-    self.hashes = malloc(sizeof(u64) * self.hashes_len);
-
-    for (u64 i = 0; i < self.hashes_len; i += 1) {
-        self.hashes[i] = le_u64_get(b);
-        b += sizeof(u64);
-        n -= sizeof(u64);
+    self->hashes_len = buffer_u32_get(&b);
+    self->hashes = malloc(sizeof(u64) * self->hashes_len);
+    for (u64 i = 0; i < self->hashes_len; i += 1) {
+        self->hashes[i] = buffer_u64_get(&b);
     }
 
-    return self;
+    return b.err;
 }
 
 typedef struct MsgResume {
@@ -1000,9 +991,8 @@ int cmd_recv(char** args, int args_len)
             return 1;
         }
 
-        const u32 msg_buf_len = header.msg_len;
-        u8* msg_buf = malloc(msg_buf_len);
-        err = tcp_recv_all(conn.fd, msg_buf, msg_buf_len);
+        Buffer msg_buf = { .len = header.msg_len, .ptr = malloc(header.msg_len) };
+        err = tcp_recv_all(conn.fd, msg_buf.ptr, msg_buf.len);
         if (err != NULL) {
             fprintf(stderr, "error: tcp_recv_all(msg): %s\n", err);
             close(conn.fd);
@@ -1010,7 +1000,14 @@ int cmd_recv(char** args, int args_len)
             return 1;
         }
 
-        MsgFile msg_file = MsgFile_deserialize(msg_buf, msg_buf_len);
+        MsgFile msg_file = {0};
+        err = MsgFile_deserialize(&msg_file, msg_buf);
+        if (err != NULL) {
+            fprintf(stderr, "error: MsgFile_deserialize: %s\n", err);
+            close(conn.fd);
+            close(listener.fd);
+            return 1;
+        }
 
         printf("msg_file.size = %" PRIu64 "\n", msg_file.size);
         printf("msg_file.name = %s\n", msg_file.name);
