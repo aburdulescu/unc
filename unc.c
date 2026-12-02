@@ -1192,6 +1192,103 @@ int cmd_recv(char** args, int args_len)
 }
 
 static
+Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const char* filepath, Buffer header_buf)
+{
+    Buffer msg_buf = { .len = header.msg_len, .ptr = malloc(header.msg_len) };
+    Error err = tcp_recv_all(conn.fd, msg_buf.ptr, msg_buf.len);
+    if (err != NULL) {
+        fprintf(stderr, "error: tcp_recv_all(resume): %s\n", err);
+        return err;
+    }
+
+    MsgResume msg = {0};
+    err = MsgResume_deserialize(&msg, msg_buf);
+    if (err != NULL) {
+        fprintf(stderr, "error: MsgResume_deserialize: %s\n", err);
+        return err;
+    }
+
+    printf("msg.index = %" PRIu64 "\n", msg.index);
+
+    if (msg.index >= hashes.len) {
+        fprintf(stderr, "error: received chunk index is out of bounds\n");
+        return err;
+    }
+
+    int fd = open(filepath, O_RDONLY, 0);
+    if (fd == -1) {
+        fprintf(stderr, "error: open: %s\n", strerror(errno));
+        return err;
+    }
+
+    if (lseek(fd, msg.index * CHUNK_LEN, SEEK_SET) == -1) {
+        fprintf(stderr, "error: lseek: %s\n", strerror(errno));
+        close(fd);
+        return err;
+    }
+
+    const u32 chunk_len = CHUNK_LEN;
+    u8* chunk = malloc(chunk_len);
+    err = NULL;
+    for (u64 i = msg.index; i < hashes.len; i += 1) {
+        u32 actual_len = 0;
+        err = chunk_read(fd, chunk, chunk_len, &actual_len);
+        if (err != NULL) {
+            fprintf(stderr, "error: failed to read chunk#%" PRIu64 ": %s\n", i, err);
+            break;
+        }
+
+        XXH64_hash_t h = XXH3_64bits(chunk, actual_len);
+        if (h != hashes.ptr[i]) {
+            fprintf(stderr, "error: chunk#%" PRIu64 " has diff hash: want %" PRIu64 " have %" PRIu64 "\n", i, hashes.ptr[i], h);
+            err = "wrong hash";
+            break;
+        }
+
+        err = send_MsgChunk(conn, (MsgChunk){.len = actual_len, .ptr = chunk});
+        if (err != NULL) {
+            fprintf(stderr, "error: send_MsgChunk: %s\n", err);
+            break;
+        }
+    }
+    if (err != NULL) {
+        close(fd);
+        return err;
+    }
+
+    // wait for done
+    {
+        err = tcp_recv_all(conn.fd, header_buf.ptr, header_buf.len);
+        if (err != NULL) {
+            fprintf(stderr, "error: tcp_recv_all: %s\n", err);
+            close(fd);
+            return err;
+        }
+
+        MsgHeader header = {0};
+        err = MsgHeader_deserialize(&header, header_buf);
+        if (err != NULL) {
+            fprintf(stderr, "error: MsgHeader_deserialize: %s\n", err);
+            close(fd);
+            return err;
+        }
+
+        printf("header.msg = %u\n", header.msg);
+        printf("header.msg_len = %u\n", header.msg_len);
+
+        if (header.msg != MSG_TYPE_DONE) {
+            fprintf(stderr, "error: unexpected msg: %d\n", header.msg);
+            close(fd);
+            return err;
+        }
+    }
+
+    close(fd);
+
+    return NULL;
+}
+
+static
 int cmd_send(char** args, int args_len)
 {
     if (args_len < 2) {
@@ -1288,118 +1385,32 @@ int cmd_send(char** args, int args_len)
         printf("header.msg = %u\n", header.msg);
         printf("header.msg_len = %u\n", header.msg_len);
 
+        err = NULL;
         switch (header.msg) {
 
         case MSG_TYPE_DONE: {
+            err = NULL;
             printf("done\n");
         } break;
 
         case MSG_TYPE_RESUME: {
-            Buffer msg_buf = { .len = header.msg_len, .ptr = malloc(header.msg_len) };
-            err = tcp_recv_all(conn.fd, msg_buf.ptr, msg_buf.len);
+            err = cmd_send_resume(header, conn, hashes, filepath, header_buf);
             if (err != NULL) {
-                fprintf(stderr, "error: tcp_recv_all(resume): %s\n", err);
                 close(conn.fd);
                 return 1;
             }
 
-            MsgResume msg = {0};
-            err = MsgResume_deserialize(&msg, msg_buf);
-            if (err != NULL) {
-                fprintf(stderr, "error: MsgResume_deserialize: %s\n", err);
-                close(conn.fd);
-                return 1;
-            }
-
-            printf("msg.index = %" PRIu64 "\n", msg.index);
-
-            if (msg.index >= hashes.len) {
-                fprintf(stderr, "error: received chunk index is out of bounds\n");
-                close(conn.fd);
-                return 1;
-            }
-
-            int fd = open(filepath, O_RDONLY, 0);
-            if (fd == -1) {
-                fprintf(stderr, "error: open: %s\n", strerror(errno));
-                close(conn.fd);
-                return 1;
-            }
-
-            if (lseek(fd, msg.index * CHUNK_LEN, SEEK_SET) == -1) {
-                fprintf(stderr, "error: lseek: %s\n", strerror(errno));
-                close(fd);
-                close(conn.fd);
-                return 1;
-            }
-
-            const u32 chunk_len = CHUNK_LEN;
-            u8* chunk = malloc(chunk_len);
-            err = NULL;
-            for (u64 i = msg.index; i < hashes.len; i += 1) {
-                u32 actual_len = 0;
-                err = chunk_read(fd, chunk, chunk_len, &actual_len);
-                if (err != NULL) {
-                    fprintf(stderr, "error: failed to read chunk#%" PRIu64 ": %s\n", i, err);
-                    break;
-                }
-
-                XXH64_hash_t h = XXH3_64bits(chunk, actual_len);
-                if (h != hashes.ptr[i]) {
-                    fprintf(stderr, "error: chunk#%" PRIu64 " has diff hash: want %" PRIu64 " have %" PRIu64 "\n", i, hashes.ptr[i], h);
-                    err = "wrong hash";
-                    break;
-                }
-
-                err = send_MsgChunk(conn, (MsgChunk){.len = actual_len, .ptr = chunk});
-                if (err != NULL) {
-                    fprintf(stderr, "error: send_MsgChunk: %s\n", err);
-                    break;
-                }
-            }
-            if (err != NULL) {
-                close(fd);
-                close(conn.fd);
-                return 1;
-            }
-
-            // wait for done
-            {
-                err = tcp_recv_all(conn.fd, header_buf.ptr, header_buf.len);
-                if (err != NULL) {
-                    fprintf(stderr, "error: tcp_recv_all: %s\n", err);
-                    close(fd);
-                    close(conn.fd);
-                    return 1;
-                }
-
-                MsgHeader header = {0};
-                err = MsgHeader_deserialize(&header, header_buf);
-                if (err != NULL) {
-                    fprintf(stderr, "error: MsgHeader_deserialize: %s\n", err);
-                    close(fd);
-                    close(conn.fd);
-                    return 1;
-                }
-
-                printf("header.msg = %u\n", header.msg);
-                printf("header.msg_len = %u\n", header.msg_len);
-
-                if (header.msg != MSG_TYPE_DONE) {
-                    fprintf(stderr, "error: unexpected msg: %d\n", header.msg);
-                    close(fd);
-                    close(conn.fd);
-                    return 1;
-                }
-            }
-
-            close(fd);
         } break;
 
         default: {
+            err = "unexpected msg";
             fprintf(stderr, "error: unexpected msg: %" PRIu8 "\n", header.msg);
         } break;
 
+        }
+        if (err != NULL) {
+            close(conn.fd);
+            return 1;
         }
     }
 
