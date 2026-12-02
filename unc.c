@@ -632,6 +632,14 @@ Error send_MsgResume(TcpConnection conn, MsgResume msg)
     return tcp_send_all(conn.fd, buf_ptr, buf_len);
 }
 
+//
+// buf_ptr layout: [MsgHeader 5][MsgChunk.len 4][chunk bytes, chunk_len max]
+// MsgChunk_serialize writes only the u32 len;
+// the chunk bytes are already in place, written by chunk_read() directly into the buffer.
+//
+// this is the only special case, the other messages are small enough and most are sent once
+// which means we can be lazy with copies and heap allocs
+//
 static
 Error send_MsgChunk(TcpConnection conn, MsgChunk msg, u8* buf_ptr, u32 buf_len)
 {
