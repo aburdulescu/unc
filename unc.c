@@ -533,27 +533,16 @@ typedef struct MsgResume {
 static const u32 MsgResume_len = sizeof(u64);
 
 static
-void MsgResume_serialize(MsgResume self, u8* b, u32 n)
+void MsgResume_serialize(MsgResume self, Buffer* b)
 {
-    unc_assert(n >= MsgResume_len);
-
-    le_u64_put(b, self.index);
-    b += sizeof(u64);
-    n -= sizeof(u64);
+    buffer_u64_put(b, self.index);
 }
 
 static
-MsgResume MsgResume_deserialize(const u8* b, u32 n)
+Error MsgResume_deserialize(MsgResume* self, Buffer b)
 {
-    unc_assert(n >= MsgResume_len);
-
-    MsgResume self = {0};
-
-    self.index = le_u64_get(b);
-    b += sizeof(u64);
-    n -= sizeof(u64);
-
-    return self;
+    self->index = buffer_u64_get(&b);
+    return b.err;
 }
 
 typedef struct MsgChunk {
@@ -568,40 +557,20 @@ u32 MsgChunk_len(u32 len)
 }
 
 static
-void MsgChunk_serialize(MsgChunk self, u8* b, u32 n)
+void MsgChunk_serialize(MsgChunk self, Buffer* b)
 {
-    const u32 msg_len = MsgChunk_len(self.len);
-    unc_assert(n >= msg_len);
-
-    le_u32_put(b, self.len);
-    b += sizeof(u32);
-    n -= sizeof(u32);
-
+    buffer_u32_put(b, self.len);
     // TODO: avoid copy
-    memcpy(b, self.ptr, self.len);
-    b += self.len;
-    n -= self.len;
+    buffer_put(b, self.ptr, self.len);
 }
 
 static
-MsgChunk MsgChunk_deserialize(const u8* b, u32 n)
+Error MsgChunk_deserialize(MsgChunk* self, Buffer b)
 {
-    unc_assert(n >= sizeof(u32));
-
-    MsgChunk self = {0};
-
-    self.len = le_u32_get(b);
-    b += sizeof(u32);
-    n -= sizeof(u32);
-
-    unc_assert(n >= self.len);
-
-    self.ptr = malloc(self.len);
-    memcpy(self.ptr, b, self.len);
-    b += self.len;
-    n -= self.len;
-
-    return self;
+    self->len = buffer_u32_get(&b);
+    self->ptr = malloc(self->len);
+    buffer_get(&b, self->ptr, self->len);
+    return b.err;
 }
 
 static
@@ -644,8 +613,8 @@ Error send_MsgResume(TcpConnection conn, MsgResume msg)
         Buffer buf = { .len = buf_len, .ptr = buf_ptr };
         const MsgHeader header = { .msg = MSG_TYPE_RESUME, .msg_len = msg_len };
         MsgHeader_serialize(header, &buf);
+        MsgResume_serialize(msg, &buf);
         if (buf.err != NULL) return buf.err;
-        MsgResume_serialize(msg, buf.ptr, buf.len);
     }
     return tcp_send_all(conn.fd, buf_ptr, buf_len);
 }
@@ -660,8 +629,8 @@ Error send_MsgChunk(TcpConnection conn, MsgChunk msg)
         Buffer buf = { .len = buf_len, .ptr = buf_ptr };
         const MsgHeader header = { .msg = MSG_TYPE_CHUNK, .msg_len = msg_len };
         MsgHeader_serialize(header, &buf);
+        MsgChunk_serialize(msg, &buf);
         if (buf.err != NULL) return buf.err;
-        MsgChunk_serialize(msg, buf.ptr, buf.len);
     }
     return tcp_send_all(conn.fd, buf_ptr, buf_len);
 }
@@ -1154,15 +1123,19 @@ int cmd_recv(char** args, int args_len)
                     break;
                 }
 
-                const u32 msg_buf_len = header.msg_len;
-                u8* msg_buf = malloc(msg_buf_len);
-                err = tcp_recv_all(conn.fd, msg_buf, msg_buf_len);
+                Buffer msg_buf = { .len = header.msg_len, .ptr = malloc(header.msg_len) };
+                err = tcp_recv_all(conn.fd, msg_buf.ptr, msg_buf.len);
                 if (err != NULL) {
                     fprintf(stderr, "error: tcp_recv_all(msg): %s\n", err);
                     break;
                 }
 
-                MsgChunk msg_chunk = MsgChunk_deserialize(msg_buf, msg_buf_len);
+                MsgChunk msg_chunk = {0};
+                err = MsgChunk_deserialize(&msg_chunk, msg_buf);
+                if (err != NULL) {
+                    fprintf(stderr, "error: MsgChunk_deserialize: %s\n", err);
+                    break;
+                }
 
                 XXH64_hash_t h = XXH3_64bits(msg_chunk.ptr, msg_chunk.len);
                 if (h != msg_file.hashes[i]) {
@@ -1322,16 +1295,21 @@ int cmd_send(char** args, int args_len)
         } break;
 
         case MSG_TYPE_RESUME: {
-            const u32 msg_buf_len = header.msg_len;
-            u8* msg_buf = malloc(msg_buf_len);
-            err = tcp_recv_all(conn.fd, msg_buf, msg_buf_len);
+            Buffer msg_buf = { .len = header.msg_len, .ptr = malloc(header.msg_len) };
+            err = tcp_recv_all(conn.fd, msg_buf.ptr, msg_buf.len);
             if (err != NULL) {
                 fprintf(stderr, "error: tcp_recv_all(resume): %s\n", err);
                 close(conn.fd);
                 return 1;
             }
 
-            MsgResume msg = MsgResume_deserialize(msg_buf, msg_buf_len);
+            MsgResume msg = {0};
+            err = MsgResume_deserialize(&msg, msg_buf);
+            if (err != NULL) {
+                fprintf(stderr, "error: MsgResume_deserialize: %s\n", err);
+                close(conn.fd);
+                return 1;
+            }
 
             printf("msg.index = %" PRIu64 "\n", msg.index);
 
