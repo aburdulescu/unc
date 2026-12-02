@@ -560,8 +560,9 @@ static
 void MsgChunk_serialize(MsgChunk self, Buffer* b)
 {
     buffer_u32_put(b, self.len);
-    // TODO: avoid copy
-    buffer_put(b, self.ptr, self.len);
+
+    // .ptr needs no update since:
+    // chunk is already written in the buffer
 }
 
 static
@@ -620,12 +621,11 @@ Error send_MsgResume(TcpConnection conn, MsgResume msg)
 }
 
 static
-Error send_MsgChunk(TcpConnection conn, MsgChunk msg)
+Error send_MsgChunk(TcpConnection conn, MsgChunk msg, u8* buf_ptr, u32 buf_len)
 {
-    const u32 msg_len = MsgChunk_len(msg.len);
-    const u32 buf_len = MsgHeader_len + msg_len;
-    u8* buf_ptr = malloc(buf_len);
+    // get buffer from outside
     {
+        const u32 msg_len = buf_len - MsgHeader_len;
         Buffer buf = { .len = buf_len, .ptr = buf_ptr };
         const MsgHeader header = { .msg = MSG_TYPE_CHUNK, .msg_len = msg_len };
         MsgHeader_serialize(header, &buf);
@@ -1227,8 +1227,15 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
         return err;
     }
 
+    // here do some "hacks" to avoid alloc and copy of each chunk
+    // basically write the chunk directly to the serialized buffer
+
     const u32 chunk_len = CHUNK_LEN;
-    u8* chunk = malloc(chunk_len);
+    const u32 msg_len = MsgChunk_len(chunk_len);
+    const u32 buf_len = MsgHeader_len + msg_len;
+    u8* buf_ptr = malloc(buf_len);
+    u8* chunk = buf_ptr + MsgHeader_len + sizeof(u32); // write chunk in place
+
     err = NULL;
     for (u64 i = msg.index; i < hashes.len; i += 1) {
         u32 actual_len = 0;
@@ -1245,7 +1252,11 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
             break;
         }
 
-        err = send_MsgChunk(conn, (MsgChunk){.len = actual_len, .ptr = chunk});
+        // update lenghts since last chunk can be smaller
+        const MsgChunk msg = { .len = actual_len, .ptr = chunk };
+        const u32 actual_buf_len = MsgHeader_len + MsgChunk_len(actual_len);
+
+        err = send_MsgChunk(conn, msg, buf_ptr, actual_buf_len);
         if (err != NULL) {
             fprintf(stderr, "error: send_MsgChunk: %s\n", err);
             break;
