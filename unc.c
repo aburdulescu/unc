@@ -407,7 +407,7 @@ u64 buffer_u64_get(Buffer* self)
 }
 
 static
-void buffer_put(Buffer* self, u8* v, u32 n)
+void buffer_put(Buffer* self, const u8* v, u32 n)
 {
     if (self->err != NULL) return;
     if (self->len < n) { self->err = "length too small"; return; }
@@ -417,11 +417,21 @@ void buffer_put(Buffer* self, u8* v, u32 n)
 }
 
 static
-void buffer_get(Buffer* self, u8* v, u32 n)
+void buffer_get_cpy(Buffer* self, u8* v, u32 n)
 {
     if (self->err != NULL) return;
     if (self->len < n) { self->err = "length too small"; return; }
     memcpy(v, self->ptr, n);
+    self->ptr += n;
+    self->len -= n;
+}
+
+static
+void buffer_get_ptr(Buffer* self, u8** v, u32 n)
+{
+    if (self->err != NULL) return;
+    if (self->len < n) { self->err = "length too small"; return; }
+    *v = self->ptr;
     self->ptr += n;
     self->len -= n;
 }
@@ -517,7 +527,7 @@ Error MsgFile_deserialize(MsgFile* self, Buffer b)
     self->chunk_len = buffer_u32_get(&b);
     self->name_len = buffer_u32_get(&b);
     self->name = malloc(self->name_len);
-    buffer_get(&b, (u8*)self->name, self->name_len);
+    buffer_get_cpy(&b, (u8*)self->name, self->name_len);
 
     self->hashes_len = buffer_u32_get(&b);
     self->hashes = malloc(sizeof(u64) * self->hashes_len);
@@ -571,8 +581,8 @@ static
 Error MsgChunk_deserialize(MsgChunk* self, Buffer b)
 {
     self->len = buffer_u32_get(&b);
-    self->ptr = malloc(self->len);
-    buffer_get(&b, self->ptr, self->len);
+    // zero copy, need only the ptr
+    buffer_get_ptr(&b, &self->ptr, self->len);
     return b.err;
 }
 
@@ -1100,6 +1110,9 @@ int cmd_recv(char** args, int args_len)
                 return 1;
             }
 
+            const u32 msg_chunk_len = MsgChunk_len(msg_file.chunk_len);
+            Buffer msg_chunk_buf = { .len = msg_chunk_len, .ptr = malloc(msg_chunk_len) };
+
             err = NULL;
             for (u64 i = result.index; i < msg_file.hashes_len; i += 1) {
                 err = tcp_recv_all(conn.fd, header_buf.ptr, header_buf.len);
@@ -1124,15 +1137,14 @@ int cmd_recv(char** args, int args_len)
                     break;
                 }
 
-                Buffer msg_buf = { .len = header.msg_len, .ptr = malloc(header.msg_len) };
-                err = tcp_recv_all(conn.fd, msg_buf.ptr, msg_buf.len);
+                err = tcp_recv_all(conn.fd, msg_chunk_buf.ptr, msg_chunk_buf.len);
                 if (err != NULL) {
                     fprintf(stderr, "error: tcp_recv_all(msg): %s\n", err);
                     break;
                 }
 
                 MsgChunk msg_chunk = {0};
-                err = MsgChunk_deserialize(&msg_chunk, msg_buf);
+                err = MsgChunk_deserialize(&msg_chunk, msg_chunk_buf);
                 if (err != NULL) {
                     fprintf(stderr, "error: MsgChunk_deserialize: %s\n", err);
                     break;
