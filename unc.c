@@ -26,6 +26,8 @@ void unc_assert_fail(const char *expr, const char *file, int line, const char *f
 
 #define unc_assert(x) ((void)((x) || (unc_assert_fail(#x, __FILE__, __LINE__, __func__), 0)))
 
+#define UNC_PATH_MAX 4096
+
 typedef const char* Error;
 typedef uint8_t  u8;
 typedef uint16_t u16;
@@ -35,6 +37,8 @@ typedef int8_t   i8;
 typedef int16_t  i16;
 typedef int32_t  i32;
 typedef int64_t  i64;
+
+static const u32 UNC_PROTOCOL_VERSION = 1;
 
 typedef struct IpString {
     char str[INET6_ADDRSTRLEN];
@@ -422,8 +426,6 @@ void buffer_get(Buffer* self, u8* v, u32 n)
     self->len -= n;
 }
 
-static const u32 UNC_PROTOCOL_VERSION = 1;
-
 typedef enum MsgType {
     MSG_TYPE_UNKNOWN = 0,
     MSG_TYPE_HANDSHAKE,
@@ -479,11 +481,10 @@ Error MsgHandshake_deserialize(MsgHandshake* self, Buffer b)
 
 typedef struct MsgFile {
     u64 size;
+    u32 chunk_len;
 
     u32 name_len; // must include \0
     char* name;
-
-    // TODO: chunk_len?
 
     u32 hashes_len;
     u64* hashes;
@@ -492,13 +493,14 @@ typedef struct MsgFile {
 static
 u32 MsgFile_len(u32 name_len, u32 hashes_len)
 {
-    return sizeof(u64) + sizeof(u32) + sizeof(char) * name_len + sizeof(u32) + sizeof(u64) * hashes_len;
+    return sizeof(u64) + sizeof(u32) + sizeof(u32) + sizeof(char) * name_len + sizeof(u32) + sizeof(u64) * hashes_len;
 }
 
 static
 void MsgFile_serialize(MsgFile self, Buffer* b)
 {
     buffer_u64_put(b, self.size);
+    buffer_u32_put(b, self.chunk_len);
     buffer_u32_put(b, self.name_len);
     buffer_put(b, (u8*)self.name, self.name_len);
     buffer_u32_put(b, self.hashes_len);
@@ -512,7 +514,7 @@ static
 Error MsgFile_deserialize(MsgFile* self, Buffer b)
 {
     self->size = buffer_u64_get(&b);
-
+    self->chunk_len = buffer_u32_get(&b);
     self->name_len = buffer_u32_get(&b);
     self->name = malloc(self->name_len);
     buffer_get(&b, (u8*)self->name, self->name_len);
@@ -679,21 +681,17 @@ void hashes_append(Hashes* self, u64 v)
     self->len += 1;
 }
 
-#define CHUNK_LEN (512 * 1024)
-
 static
-Error hash_file(const char* filepath, Hashes* hashes)
+Error hash_file(const char* filepath, u8* chunk, u32 chunk_len, Hashes* hashes)
 {
     int fd = open(filepath, O_RDONLY, 0);
     if (fd == -1) return strerror(errno);
 
-    u8 buf[CHUNK_LEN]; // TODO: dont hardcode, make it configurable
-    const size_t buf_len = sizeof(buf);
     for (;;) {
         size_t n = 0;
 
-        while (n < buf_len) {
-            ssize_t nr = read(fd, buf + n, buf_len - n);
+        while (n < chunk_len) {
+            ssize_t nr = read(fd, chunk + n, chunk_len - n);
             if (nr > 0) {
                 n += (size_t)nr;
                 continue;
@@ -713,7 +711,7 @@ Error hash_file(const char* filepath, Hashes* hashes)
         // empty file
         if (n == 0) break;
 
-        XXH64_hash_t h = XXH3_64bits(buf, n);
+        XXH64_hash_t h = XXH3_64bits(chunk, n);
         printf("%" PRIu32 " %zu %016" PRIx64 "\n", hashes->len, n, h);
         hashes_append(hashes, h);
     }
@@ -782,13 +780,13 @@ typedef struct HashResult {
 } HashResult;
 
 static
-Error hash_and_compare(const char* path, MsgFile msg_file, HashResult* result)
+Error hash_and_compare(const char* path, u8* chunk, MsgFile msg_file, HashResult* result)
 {
     result->resume = 0;
     result->index = 0;
 
     Hashes hashes = hashes_init(10);
-    Error err = hash_file(path, &hashes);
+    Error err = hash_file(path, chunk, msg_file.chunk_len, &hashes);
     if (err != NULL) {
         fprintf(stderr, "error: hash_file: %s\n", err);
         return err;
@@ -979,14 +977,17 @@ int cmd_recv(char** args, int args_len)
         }
 
         printf("msg_file.size = %" PRIu64 "\n", msg_file.size);
+        printf("msg_file.chunk_len = %" PRIu32 "\n", msg_file.chunk_len);
         printf("msg_file.name = %s\n", msg_file.name);
         printf("msg_file.hashes_len = %" PRIu32 "\n", msg_file.hashes_len);
 
-        char path_full[PATH_MAX];
-        snprintf(path_full, PATH_MAX, "%s/%s", files_dir, msg_file.name);
+        u8* chunk = malloc(msg_file.chunk_len);
 
-        char path_part[PATH_MAX];
-        snprintf(path_part, PATH_MAX, "%s/%s.part", files_dir, msg_file.name);
+        char path_full[UNC_PATH_MAX];
+        snprintf(path_full, UNC_PATH_MAX, "%s/%s", files_dir, msg_file.name);
+
+        char path_part[UNC_PATH_MAX];
+        snprintf(path_part, UNC_PATH_MAX, "%s/%s.part", files_dir, msg_file.name);
 
         // short:
         // use part if exists -> otherwise, use full if exists -> otherwise, transfer from scratch
@@ -1035,7 +1036,7 @@ int cmd_recv(char** args, int args_len)
                 result.index = 0;
             } else {
                 // full exists
-                err = hash_and_compare(path_full, msg_file, &result);
+                err = hash_and_compare(path_full, chunk, msg_file, &result);
                 if (err != NULL) {
                     fprintf(stderr, "error: hash_and_compare: %s\n", err);
                     close(conn.fd);
@@ -1054,7 +1055,7 @@ int cmd_recv(char** args, int args_len)
             }
         } else {
             // part exists
-            err = hash_and_compare(path_part, msg_file, &result);
+            err = hash_and_compare(path_part, chunk, msg_file, &result);
             if (err != NULL) {
                 fprintf(stderr, "error: hash_and_compare: %s\n", err);
                 close(conn.fd);
@@ -1091,7 +1092,7 @@ int cmd_recv(char** args, int args_len)
                 close(listener.fd);
                 return 1;
             }
-            if (lseek(fd_part, result.index * CHUNK_LEN, SEEK_SET) == -1) {
+            if (lseek(fd_part, result.index * msg_file.chunk_len, SEEK_SET) == -1) {
                 fprintf(stderr, "error: lseek: %s\n", strerror(errno));
                 close(fd_part);
                 close(conn.fd);
@@ -1192,7 +1193,7 @@ int cmd_recv(char** args, int args_len)
 }
 
 static
-Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const char* filepath, Buffer header_buf)
+Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const char* filepath, Buffer header_buf, u32 chunk_len)
 {
     Buffer msg_buf = { .len = header.msg_len, .ptr = malloc(header.msg_len) };
     Error err = tcp_recv_all(conn.fd, msg_buf.ptr, msg_buf.len);
@@ -1221,7 +1222,7 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
         return err;
     }
 
-    if (lseek(fd, msg.index * CHUNK_LEN, SEEK_SET) == -1) {
+    if (lseek(fd, msg.index * chunk_len, SEEK_SET) == -1) {
         fprintf(stderr, "error: lseek: %s\n", strerror(errno));
         close(fd);
         return err;
@@ -1230,7 +1231,6 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
     // here do some "hacks" to avoid alloc and copy of each chunk
     // basically write the chunk directly to the serialized buffer
 
-    const u32 chunk_len = CHUNK_LEN;
     const u32 msg_len = MsgChunk_len(chunk_len);
     const u32 buf_len = MsgHeader_len + msg_len;
     u8* buf_ptr = malloc(buf_len);
@@ -1302,6 +1302,13 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
 static
 int cmd_send(char** args, int args_len)
 {
+    // TODO: take from args
+    const char* receiver_address = "127.0.0.1";
+    const int receiver_port = 10224;
+    const u32 chunk_len = 512 * 1024;
+    const u32 connect_timeout_ms = 1000;
+    const u32 num_files = 1;
+
     if (args_len < 2) {
         fprintf(stderr, "usage: unc send FILEPATH\n");
         return 1;
@@ -1310,7 +1317,8 @@ int cmd_send(char** args, int args_len)
 
     Hashes hashes = hashes_init(10);
     {
-        Error err = hash_file(filepath, &hashes);
+        u8* chunk = malloc(chunk_len);
+        Error err = hash_file(filepath, chunk, chunk_len, &hashes);
         if (err != NULL) {
             fprintf(stderr, "error: hash_file: %s\n", err);
             return 1;
@@ -1321,9 +1329,7 @@ int cmd_send(char** args, int args_len)
 
     // connect to receiver
     {
-        const int port = 10224;
-
-        Error err = tcp_dial(&conn, "127.0.0.1", port, 1000);
+        Error err = tcp_dial(&conn, receiver_address, receiver_port, connect_timeout_ms);
         if (err != NULL) {
             fprintf(stderr, "error: tcp_dial: %s\n", err);
             return 1;
@@ -1338,11 +1344,14 @@ int cmd_send(char** args, int args_len)
     }
 
     // send hanshake
-    Error err = send_MsgHandshake(conn, (MsgHandshake){.version = UNC_PROTOCOL_VERSION, .num_files = 1});
-    if (err != NULL) {
-        close(conn.fd);
-        fprintf(stderr, "error: send_MsgHandshake: %s\n", err);
-        return 1;
+    {
+        const MsgHandshake msg = { .version = UNC_PROTOCOL_VERSION, .num_files = num_files };
+        Error err = send_MsgHandshake(conn, msg);
+        if (err != NULL) {
+            close(conn.fd);
+            fprintf(stderr, "error: send_MsgHandshake: %s\n", err);
+            return 1;
+        }
     }
 
     // send file request
@@ -1359,6 +1368,7 @@ int cmd_send(char** args, int args_len)
 
         const MsgFile msg = {
             .size = st.st_size,
+            .chunk_len = chunk_len,
             .name_len = name_len,
             .name = name,
             .hashes_len = hashes.len,
@@ -1405,7 +1415,7 @@ int cmd_send(char** args, int args_len)
         } break;
 
         case MSG_TYPE_RESUME: {
-            err = cmd_send_resume(header, conn, hashes, filepath, header_buf);
+            err = cmd_send_resume(header, conn, hashes, filepath, header_buf, chunk_len);
             if (err != NULL) {
                 close(conn.fd);
                 return 1;
