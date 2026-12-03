@@ -40,6 +40,7 @@ void unc_assert_fail(const char *expr, const char *file, int line, const char *f
 #define UNC_NAME_MAX 255
 
 static const u32 UNC_PROTOCOL_VERSION = 1;
+static const u32 UNC_MSG_LEN_MAX = 32 * 1024 * 1024; // 32MB
 
 typedef struct IpString {
     char str[INET6_ADDRSTRLEN];
@@ -221,7 +222,7 @@ Error tcp_wait(int fd, short events)
 
     while (1) {
         pfd.revents = 0;
-        int rc = poll(&pfd, 1, -1);
+        int rc = poll(&pfd, 1, 10000); // 10s timeout
         if (rc < 0) {
             if (errno == EINTR) continue;
             return strerror(errno);
@@ -853,7 +854,7 @@ Error hash_and_compare(const char* path, u8* chunk, MsgFile msg_file, HashResult
 }
 
 static
-Error file_sync(int fd, u64 size, const char* src, const char* dst)
+Error file_sync(const char* base_dir, int fd, u64 size, const char* src, const char* dst)
 {
     if (ftruncate(fd, size) == -1) {
         fprintf(stderr, "error: ftruncate: %s\n", strerror(errno));
@@ -867,6 +868,17 @@ Error file_sync(int fd, u64 size, const char* src, const char* dst)
         fprintf(stderr, "error: rename: %s\n", strerror(errno));
         return strerror(errno);
     }
+    int dir_fd = open(base_dir, O_RDONLY | O_DIRECTORY);
+    if (dir_fd == -1) {
+        fprintf(stderr, "error: open(dir): %s\n", strerror(errno));
+        return strerror(errno);
+    }
+    if (fsync(dir_fd) == -1) {
+        fprintf(stderr, "error: fsync(dir): %s\n", strerror(errno));
+        close(dir_fd);
+        return strerror(errno);
+    }
+    close(dir_fd);
     return NULL;
 }
 
@@ -954,6 +966,13 @@ int cmd_recv(char** args, int args_len)
             return 1;
         }
 
+        if (header.msg_len > UNC_MSG_LEN_MAX)  {
+            fprintf(stderr, "error: msg too big\n");
+            close(conn.fd);
+            close(listener.fd);
+            return 1;
+        }
+
         Buffer msg_buf = { .len = header.msg_len, .ptr = malloc(header.msg_len) };
         err = tcp_recv_all(conn.fd, msg_buf.ptr, msg_buf.len);
         if (err != NULL) {
@@ -1007,6 +1026,13 @@ int cmd_recv(char** args, int args_len)
 
         if (header.msg != MSG_TYPE_FILE)  {
             fprintf(stderr, "error: received unexpected msg: %d\n", header.msg);
+            close(conn.fd);
+            close(listener.fd);
+            return 1;
+        }
+
+        if (header.msg_len > UNC_MSG_LEN_MAX)  {
+            fprintf(stderr, "error: msg too big\n");
             close(conn.fd);
             close(listener.fd);
             return 1;
@@ -1136,6 +1162,15 @@ int cmd_recv(char** args, int args_len)
                 close(listener.fd);
                 return 1;
             }
+            if (!result.resume) {
+                // part exists and matches -> rename to full
+                if (rename(path_part, path_full) == -1) {
+                    fprintf(stderr, "error: rename: %s\n", strerror(errno));
+                    close(conn.fd);
+                    close(listener.fd);
+                    return 1;
+                }
+            }
         }
 
         if (!result.resume) {
@@ -1243,8 +1278,7 @@ int cmd_recv(char** args, int args_len)
                 return 1;
             }
 
-            // TODO: open dir and work on that, including fsync and close the dir
-            err = file_sync(fd_part, msg_file.size, path_part, path_full);
+            err = file_sync(files_dir, fd_part, msg_file.size, path_part, path_full);
             if (err != NULL) {
                 fprintf(stderr, "error: sync_file: %s\n", err);
                 close(fd_part);
@@ -1296,7 +1330,7 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
 
     if (msg.index >= hashes.len) {
         fprintf(stderr, "error: received chunk index is out of bounds\n");
-        return err;
+        return "chunk index out of bounds";
     }
 
     int fd = open(filepath, O_RDONLY, 0);
@@ -1497,6 +1531,12 @@ int cmd_send(char** args, int args_len)
 
         printf("header.msg = %u\n", header.msg);
         printf("header.msg_len = %u\n", header.msg_len);
+
+        if (header.msg_len > UNC_MSG_LEN_MAX)  {
+            fprintf(stderr, "error: msg too big\n");
+            close(conn.fd);
+            return 1;
+        }
 
         err = NULL;
         switch (header.msg) {
