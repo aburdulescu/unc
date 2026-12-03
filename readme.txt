@@ -5,7 +5,7 @@ unc send FILEPATH
 
 Build:
 
-cc -Wall -Wextra -Wshadow -Werror -pedantic -D_POSIX_C_SOURCE=200809L -std=c99 unc.c -o unc -g
+cc -Wall -Wextra -Wshadow -Werror -pedantic -D_POSIX_C_SOURCE=200809L -std=c99 unc.c -o unc -g -fsanitize=undefined,address
 cc -Wall -Wextra -Wshadow -Werror -pedantic -D_POSIX_C_SOURCE=200809L -std=c99 unc.c -o unc -O3
 zig build
 
