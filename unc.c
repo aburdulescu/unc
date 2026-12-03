@@ -245,6 +245,7 @@ Error tcp_wait(int fd, short events)
     while (1) {
         pfd.revents = 0;
         int rc = poll(&pfd, 1, UNC_TCP_WAIT_TIMEOUT_MS);
+        if (rc == 0) return "wait timeout";
         if (rc < 0) {
             if (errno == EINTR) continue;
             return strerror(errno);
@@ -1296,7 +1297,7 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
 
     printf("msg.index = %" PRIu64 "\n", msg.index);
 
-    if (msg.index >= hashes.len) {
+    if (msg.index > hashes.len) {
         fprintf(stderr, "error: received chunk index is out of bounds\n");
         return "chunk index out of bounds";
     }
@@ -1304,11 +1305,12 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
     int fd = open(filepath, O_RDONLY, 0);
     if (fd == -1) {
         fprintf(stderr, "error: open: %s\n", strerror(errno));
-        return err;
+        return strerror(errno);
     }
 
     if (lseek(fd, msg.index * chunk_len, SEEK_SET) == -1) {
-        fprintf(stderr, "error: lseek: %s\n", strerror(errno));
+        Error err = strerror(errno);
+        fprintf(stderr, "error: lseek: %s\n", err);
         close(fd);
         return err;
     }
