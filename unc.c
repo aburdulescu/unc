@@ -919,6 +919,7 @@ int cmd_recv(char** args, int args_len)
 
     TcpListener listener = {.fd = -1};
     TcpConnection conn = {.fd = -1};
+    int fd_part = -1;
 
     Error err = tcp_listen(&listener, address, port);
     if (err != NULL) {
@@ -1151,14 +1152,13 @@ int cmd_recv(char** args, int args_len)
 
             // 4. recv chunks -> write to part -> rename(part, target) -> send DONE
 
-            int fd_part = open(path_part, O_WRONLY | O_CREAT, S_IRUSR | S_IWUSR);
+            fd_part = open(path_part, O_WRONLY | O_CREAT, S_IRUSR | S_IWUSR);
             if (fd_part == -1) {
                 fprintf(stderr, "error: open: %s\n", strerror(errno));
                 goto fail;
             }
             if (lseek(fd_part, result.index * msg_file.chunk_len, SEEK_SET) == -1) {
                 fprintf(stderr, "error: lseek: %s\n", strerror(errno));
-                close(fd_part);
                 goto fail;
             }
 
@@ -1232,11 +1232,8 @@ int cmd_recv(char** args, int args_len)
             err = file_sync(files_dir, fd_part, msg_file.size, path_part, path_full);
             if (err != NULL) {
                 fprintf(stderr, "error: sync_file: %s\n", err);
-                close(fd_part);
                 goto fail;
             }
-
-            close(fd_part);
 
             printf("file was transfered\n");
 
@@ -1250,6 +1247,7 @@ int cmd_recv(char** args, int args_len)
     }
 
     // cleanup
+    close(fd_part);
     close(conn.fd);
     close(listener.fd);
 
@@ -1257,6 +1255,7 @@ int cmd_recv(char** args, int args_len)
 
     // fail
 fail:
+    if (fd_part != -1) close(fd_part);
     if (conn.fd != -1) close(conn.fd);
     if (listener.fd != -1) close(listener.fd);
 
@@ -1360,7 +1359,7 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
 
         if (header.msg != MSG_TYPE_DONE) {
             fprintf(stderr, "error: unexpected msg: %d\n", header.msg);
-            return err;
+            return "unexpected msg";
         }
     }
 
