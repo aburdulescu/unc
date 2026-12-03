@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <stdlib.h>
+#include <time.h>
 
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -48,6 +49,20 @@ static const u32 UNC_PROTOCOL_VERSION = 1;
 static const u32 UNC_MSG_LEN_MAX = 32 * 1024 * 1024;
 static const u32 UNC_TCP_WAIT_TIMEOUT_MS = 10000;
 static const u32 UNC_TCP_CONNECT_TIMEOUT_MS = 5000;
+
+static
+i64 time_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (i64)ts.tv_sec * 1000000000LL + (i64)ts.tv_nsec; // ns
+}
+
+static
+double time_delta(i64 t0)
+{
+    return (double)(time_now() - t0) / 1000.0 / 1000.0; // ms
+}
 
 typedef struct IpString {
     char str[INET6_ADDRSTRLEN];
@@ -1322,7 +1337,7 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
             break;
         }
 
-        // update lenghts since last chunk can be smaller
+        // update lengths since last chunk can be smaller
         const MsgChunk msg = { .len = actual_len, .ptr = chunk };
         const u32 actual_buf_len = MsgHeader_len + MsgChunk_len(actual_len);
 
@@ -1385,12 +1400,14 @@ int cmd_send(char** args, int args_len)
 
     Hashes hashes = hashes_init(10);
     {
+        const i64 t0 = time_now();
         u8* chunk = malloc(chunk_len);
         Error err = hash_file(filepath, chunk, chunk_len, &hashes);
         if (err != NULL) {
             fprintf(stderr, "error: hash_file: %s\n", err);
             return 1;
         }
+        printf("perf: hash_file %.6f ms\n", time_delta(t0));
     }
 
     TcpConnection conn = {.fd = -1};
