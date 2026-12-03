@@ -1504,11 +1504,13 @@ int cmd_send(char** args, int args_len)
     // cleanup
     close(conn.fd);
 
+    return 0;
+
     // fail
 fail:
     if (conn.fd != -1) close(conn.fd);
 
-    return 0;
+    return 1;
 }
 
 int main(int argc, char** argv)
