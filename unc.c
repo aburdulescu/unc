@@ -1247,9 +1247,9 @@ int cmd_recv(char** args, int args_len)
     }
 
     // cleanup
-    close(fd_part);
-    close(conn.fd);
-    close(listener.fd);
+    if (fd_part != -1) close(fd_part);
+    if (conn.fd != -1) close(conn.fd);
+    if (listener.fd != -1) close(listener.fd);
 
     return 0;
 
@@ -1501,7 +1501,7 @@ int cmd_send(char** args, int args_len)
     }
 
     // cleanup
-    close(conn.fd);
+    if (conn.fd != -1) close(conn.fd);
 
     return 0;
 
