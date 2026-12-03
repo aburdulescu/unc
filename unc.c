@@ -71,6 +71,7 @@ static const u32 UNC_PROTOCOL_VERSION = 1;
 static const u32 UNC_MSG_LEN_MAX = 32 * 1024 * 1024;
 static const u32 UNC_TCP_WAIT_TIMEOUT_MS = 10000;
 static const u32 UNC_TCP_CONNECT_TIMEOUT_MS = 5000;
+static const u32 UNC_CHUNK_LEN_MAX = 16 * 1024 * 1024;
 
 static
 i64 time_now(void)
@@ -572,6 +573,7 @@ Error MsgFile_deserialize(MsgFile* self, Buffer b)
 {
     self->size = buffer_u64_get(&b);
     self->chunk_len = buffer_u32_get(&b);
+    if (self->chunk_len == 0 || self->chunk_len > UNC_CHUNK_LEN_MAX) return "bad chunk_len";
 
     self->name_len = buffer_u32_get(&b);
     if (self->name_len == 0 || self->name_len > UNC_NAME_MAX + 1) return "bad name_len";
@@ -1262,10 +1264,7 @@ int cmd_recv(char** args, int args_len)
                     break;
                 }
             }
-            if (err != NULL) {
-                close(fd_part);
-                goto fail;
-            }
+            if (err != NULL) goto fail;
 
             err = file_sync(files_dir, fd_part, msg_file.size, path_part, path_full);
             if (err != NULL) {
