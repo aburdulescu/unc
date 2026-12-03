@@ -1,3 +1,6 @@
 /unc
 /unc.dSYM/
 /files/
+/.zig-cache/
+/zig-out/
+/zig
