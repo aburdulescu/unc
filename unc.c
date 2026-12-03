@@ -1,3 +1,8 @@
+// large file support
+#define _LARGEFILE64_SOURCE 1
+// force file offsets to 64 bits
+#define _FILE_OFFSET_BITS 64
+
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
@@ -40,7 +45,9 @@ void unc_assert_fail(const char *expr, const char *file, int line, const char *f
 #define UNC_NAME_MAX 255
 
 static const u32 UNC_PROTOCOL_VERSION = 1;
-static const u32 UNC_MSG_LEN_MAX = 32 * 1024 * 1024; // 32MB
+static const u32 UNC_MSG_LEN_MAX = 32 * 1024 * 1024;
+static const u32 UNC_TCP_WAIT_TIMEOUT_MS = 10000;
+static const u32 UNC_TCP_CONNECT_TIMEOUT_MS = 5000;
 
 typedef struct IpString {
     char str[INET6_ADDRSTRLEN];
@@ -222,7 +229,7 @@ Error tcp_wait(int fd, short events)
 
     while (1) {
         pfd.revents = 0;
-        int rc = poll(&pfd, 1, 10000); // 10s timeout
+        int rc = poll(&pfd, 1, UNC_TCP_WAIT_TIMEOUT_MS);
         if (rc < 0) {
             if (errno == EINTR) continue;
             return strerror(errno);
@@ -1426,7 +1433,6 @@ int cmd_send(char** args, int args_len)
 
     // sensible defaults
     const u32 chunk_len = 512 * 1024;
-    const u32 connect_timeout_ms = 1000;
 
     if (args_len < 2) {
         fprintf(stderr, "usage: unc send FILEPATH\n");
@@ -1448,7 +1454,7 @@ int cmd_send(char** args, int args_len)
 
     // connect to receiver
     {
-        Error err = tcp_dial(&conn, receiver_address, receiver_port, connect_timeout_ms);
+        Error err = tcp_dial(&conn, receiver_address, receiver_port, UNC_TCP_CONNECT_TIMEOUT_MS);
         if (err != NULL) {
             fprintf(stderr, "error: tcp_dial: %s\n", err);
             return 1;
