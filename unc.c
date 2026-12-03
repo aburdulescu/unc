@@ -918,6 +918,8 @@ int cmd_recv(char** args, int args_len)
     const int port = 10224;
 
     TcpListener listener = {.fd = -1};
+    TcpConnection conn = {.fd = -1};
+
     Error err = tcp_listen(&listener, address, port);
     if (err != NULL) {
         fprintf(stderr, "error: tcp_listen: %s\n", err);
@@ -926,20 +928,16 @@ int cmd_recv(char** args, int args_len)
 
     printf("listening on %s:%d\n", address, port);
 
-    TcpConnection conn = {.fd = -1};
     int rc = tcp_accept(listener, &conn);
     if (rc != 0) {
         fprintf(stderr, "error: tcp_accept: %s\n", strerror(rc));
-        close(listener.fd);
-        return 1;
+        goto fail;
     }
 
     err = tcp_set_nonblocking(conn.fd);
     if (err != NULL) {
         fprintf(stderr, "error: tcp_set_nonblocking: %s\n", err);
-        close(conn.fd);
-        close(listener.fd);
-        return 1;
+        goto fail;
     }
 
     const u32 header_buf_len = MsgHeader_len;
@@ -950,52 +948,40 @@ int cmd_recv(char** args, int args_len)
         err = tcp_recv_all(conn.fd, header_buf.ptr, header_buf.len);
         if (err != NULL) {
             fprintf(stderr, "error: tcp_recv_all(header): %s\n", err);
-            close(conn.fd);
-            close(listener.fd);
-            return 1;
+            goto fail;
         }
 
         MsgHeader header = {0};
         Error err = MsgHeader_deserialize(&header, header_buf);
         if (err != NULL) {
             fprintf(stderr, "error: MsgHeader_deserialize: %s\n", err);
-            close(conn.fd);
-            close(listener.fd);
-            return 1;
+            goto fail;
         }
         printf("header.msg = %u\n", header.msg);
         printf("header.msg_len = %u\n", header.msg_len);
 
         if (header.msg != MSG_TYPE_HANDSHAKE)  {
             fprintf(stderr, "error: received unexpected msg: %d\n", header.msg);
-            close(conn.fd);
-            close(listener.fd);
-            return 1;
+            goto fail;
         }
 
         if (header.msg_len > UNC_MSG_LEN_MAX)  {
             fprintf(stderr, "error: msg too big\n");
-            close(conn.fd);
-            close(listener.fd);
-            return 1;
+            goto fail;
         }
 
         Buffer msg_buf = { .len = header.msg_len, .ptr = malloc(header.msg_len) };
         err = tcp_recv_all(conn.fd, msg_buf.ptr, msg_buf.len);
         if (err != NULL) {
             fprintf(stderr, "error: tcp_recv_all(msg): %s\n", err);
-            close(conn.fd);
-            close(listener.fd);
-            return 1;
+            goto fail;
         }
 
         MsgHandshake msg = {0};
         err = MsgHandshake_deserialize(&msg, msg_buf);
         if (err != NULL) {
             fprintf(stderr, "error: MsgHandshake_deserialize: %s\n", err);
-            close(conn.fd);
-            close(listener.fd);
-            return 1;
+            goto fail;
         }
 
         printf("msg.version = %" PRIu32 "\n", msg.version);
@@ -1003,9 +989,7 @@ int cmd_recv(char** args, int args_len)
 
         if (msg.version != UNC_PROTOCOL_VERSION) {
             fprintf(stderr, "error: unexpected protocol version: want %" PRIu32 "\n", UNC_PROTOCOL_VERSION);
-            close(conn.fd);
-            close(listener.fd);
-            return 1;
+            goto fail;
         }
     }
 
@@ -1014,18 +998,14 @@ int cmd_recv(char** args, int args_len)
         err = tcp_recv_all(conn.fd, header_buf.ptr, header_buf.len);
         if (err != NULL) {
             fprintf(stderr, "error: tcp_recv_all(header): %s\n", err);
-            close(conn.fd);
-            close(listener.fd);
-            return 1;
+            goto fail;
         }
 
         MsgHeader header = {0};
         Error err = MsgHeader_deserialize(&header, header_buf);
         if (err != NULL) {
             fprintf(stderr, "error: MsgHeader_deserialize: %s\n", err);
-            close(conn.fd);
-            close(listener.fd);
-            return 1;
+            goto fail;
         }
 
         printf("header.msg = %u\n", header.msg);
@@ -1033,34 +1013,26 @@ int cmd_recv(char** args, int args_len)
 
         if (header.msg != MSG_TYPE_FILE)  {
             fprintf(stderr, "error: received unexpected msg: %d\n", header.msg);
-            close(conn.fd);
-            close(listener.fd);
-            return 1;
+            goto fail;
         }
 
         if (header.msg_len > UNC_MSG_LEN_MAX)  {
             fprintf(stderr, "error: msg too big\n");
-            close(conn.fd);
-            close(listener.fd);
-            return 1;
+            goto fail;
         }
 
         Buffer msg_buf = { .len = header.msg_len, .ptr = malloc(header.msg_len) };
         err = tcp_recv_all(conn.fd, msg_buf.ptr, msg_buf.len);
         if (err != NULL) {
             fprintf(stderr, "error: tcp_recv_all(msg): %s\n", err);
-            close(conn.fd);
-            close(listener.fd);
-            return 1;
+            goto fail;
         }
 
         MsgFile msg_file = {0};
         err = MsgFile_deserialize(&msg_file, msg_buf);
         if (err != NULL) {
             fprintf(stderr, "error: MsgFile_deserialize: %s\n", err);
-            close(conn.fd);
-            close(listener.fd);
-            return 1;
+            goto fail;
         }
 
         printf("msg_file.size = %" PRIu64 "\n", msg_file.size);
@@ -1071,9 +1043,7 @@ int cmd_recv(char** args, int args_len)
         err = filename_validate(msg_file.name, msg_file.name_len);
         if (err != NULL) {
             fprintf(stderr, "error: invalid filename: %s\n", err);
-            close(conn.fd);
-            close(listener.fd);
-            return 1;
+            goto fail;
         }
 
         u8* chunk = malloc(msg_file.chunk_len);
@@ -1082,18 +1052,14 @@ int cmd_recv(char** args, int args_len)
         int n = snprintf(path_full, sizeof(path_full), "%s/%s", files_dir, msg_file.name);
         if (n < 0 || (size_t)n >= sizeof(path_full)) {
             fprintf(stderr, "error: path_full too long\n");
-            close(conn.fd);
-            close(listener.fd);
-            return 1;
+            goto fail;
         }
 
         char path_part[UNC_PATH_MAX];
         n = snprintf(path_part, sizeof(path_part), "%s/%s.part", files_dir, msg_file.name);
         if (n < 0 || (size_t)n >= sizeof(path_part)) {
             fprintf(stderr, "error: path_part too long\n");
-            close(conn.fd);
-            close(listener.fd);
-            return 1;
+            goto fail;
         }
 
         // short:
@@ -1120,9 +1086,7 @@ int cmd_recv(char** args, int args_len)
         if (stat(path_part, &st) == -1) {
             if (errno != ENOENT) {
                 fprintf(stderr, "error: stat(part): %s\n", strerror(errno));
-                close(conn.fd);
-                close(listener.fd);
-                return 1;
+                goto fail;
             }
 
             // errno == ENOENT -> part does not exist
@@ -1131,9 +1095,7 @@ int cmd_recv(char** args, int args_len)
             if (stat(path_full, &st) == -1) {
                 if (errno != ENOENT) {
                     fprintf(stderr, "error: stat(full): %s\n", strerror(errno));
-                    close(conn.fd);
-                    close(listener.fd);
-                    return 1;
+                    goto fail;
                 }
 
                 // errno == ENOENT -> full does not exist
@@ -1146,17 +1108,13 @@ int cmd_recv(char** args, int args_len)
                 err = hash_and_compare(path_full, chunk, msg_file, &result);
                 if (err != NULL) {
                     fprintf(stderr, "error: hash_and_compare: %s\n", err);
-                    close(conn.fd);
-                    close(listener.fd);
-                    return 1;
+                    goto fail;
                 }
                 if (result.resume) {
                     // rename to part
                     if (rename(path_full, path_part) == -1) {
                         fprintf(stderr, "error: rename: %s\n", strerror(errno));
-                        close(conn.fd);
-                        close(listener.fd);
-                        return 1;
+                        goto fail;
                     }
                 }
             }
@@ -1165,17 +1123,13 @@ int cmd_recv(char** args, int args_len)
             err = hash_and_compare(path_part, chunk, msg_file, &result);
             if (err != NULL) {
                 fprintf(stderr, "error: hash_and_compare: %s\n", err);
-                close(conn.fd);
-                close(listener.fd);
-                return 1;
+                goto fail;
             }
             if (!result.resume) {
                 // part exists and matches -> rename to full
                 if (rename(path_part, path_full) == -1) {
                     fprintf(stderr, "error: rename: %s\n", strerror(errno));
-                    close(conn.fd);
-                    close(listener.fd);
-                    return 1;
+                    goto fail;
                 }
             }
         }
@@ -1185,18 +1139,14 @@ int cmd_recv(char** args, int args_len)
             Error err = send_Msg(conn, MSG_TYPE_DONE);
             if (err != NULL) {
                 fprintf(stderr, "error: send_MsgDone: %s\n", err);
-                close(conn.fd);
-                close(listener.fd);
-                return 1;
+                goto fail;
             }
         } else {
             // send RESUME(index)
             Error err = send_MsgResume(conn, (MsgResume){.index = result.index});
             if (err != NULL) {
                 fprintf(stderr, "error: send_MsgResume: %s\n", err);
-                close(conn.fd);
-                close(listener.fd);
-                return 1;
+                goto fail;
             }
 
             // 4. recv chunks -> write to part -> rename(part, target) -> send DONE
@@ -1204,16 +1154,12 @@ int cmd_recv(char** args, int args_len)
             int fd_part = open(path_part, O_WRONLY | O_CREAT, S_IRUSR | S_IWUSR);
             if (fd_part == -1) {
                 fprintf(stderr, "error: open: %s\n", strerror(errno));
-                close(conn.fd);
-                close(listener.fd);
-                return 1;
+                goto fail;
             }
             if (lseek(fd_part, result.index * msg_file.chunk_len, SEEK_SET) == -1) {
                 fprintf(stderr, "error: lseek: %s\n", strerror(errno));
                 close(fd_part);
-                close(conn.fd);
-                close(listener.fd);
-                return 1;
+                goto fail;
             }
 
             const u32 msg_chunk_len_max = MsgChunk_len(msg_file.chunk_len);
@@ -1280,18 +1226,14 @@ int cmd_recv(char** args, int args_len)
             }
             if (err != NULL) {
                 close(fd_part);
-                close(conn.fd);
-                close(listener.fd);
-                return 1;
+                goto fail;
             }
 
             err = file_sync(files_dir, fd_part, msg_file.size, path_part, path_full);
             if (err != NULL) {
                 fprintf(stderr, "error: sync_file: %s\n", err);
                 close(fd_part);
-                close(conn.fd);
-                close(listener.fd);
-                return 1;
+                goto fail;
             }
 
             close(fd_part);
@@ -1302,9 +1244,7 @@ int cmd_recv(char** args, int args_len)
             err = send_Msg(conn, MSG_TYPE_DONE);
             if (err != NULL) {
                 fprintf(stderr, "error: send_Msg(done): %s\n", err);
-                close(conn.fd);
-                close(listener.fd);
-                return 1;
+                goto fail;
             }
         }
     }
@@ -1314,6 +1254,13 @@ int cmd_recv(char** args, int args_len)
     close(listener.fd);
 
     return 0;
+
+    // fail
+fail:
+    if (conn.fd != -1) close(conn.fd);
+    if (listener.fd != -1) close(listener.fd);
+
+    return 1;
 }
 
 static
@@ -1391,12 +1338,13 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
         return err;
     }
 
+    close(fd);
+
     // wait for done
     {
         err = tcp_recv_all(conn.fd, header_buf.ptr, header_buf.len);
         if (err != NULL) {
             fprintf(stderr, "error: tcp_recv_all: %s\n", err);
-            close(fd);
             return err;
         }
 
@@ -1404,7 +1352,6 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
         err = MsgHeader_deserialize(&header, header_buf);
         if (err != NULL) {
             fprintf(stderr, "error: MsgHeader_deserialize: %s\n", err);
-            close(fd);
             return err;
         }
 
@@ -1413,12 +1360,9 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
 
         if (header.msg != MSG_TYPE_DONE) {
             fprintf(stderr, "error: unexpected msg: %d\n", header.msg);
-            close(fd);
             return err;
         }
     }
-
-    close(fd);
 
     return NULL;
 }
@@ -1462,9 +1406,8 @@ int cmd_send(char** args, int args_len)
 
         err = tcp_set_nonblocking(conn.fd);
         if (err != NULL) {
-            close(conn.fd);
             fprintf(stderr, "error: tcp_set_nonblocking: %s\n", err);
-            return 1;
+            goto fail;
         }
     }
 
@@ -1473,9 +1416,8 @@ int cmd_send(char** args, int args_len)
         const MsgHandshake msg = { .version = UNC_PROTOCOL_VERSION, .num_files = num_files };
         Error err = send_MsgHandshake(conn, msg);
         if (err != NULL) {
-            close(conn.fd);
             fprintf(stderr, "error: send_MsgHandshake: %s\n", err);
-            return 1;
+            goto fail;
         }
     }
 
@@ -1483,9 +1425,8 @@ int cmd_send(char** args, int args_len)
     {
         struct stat st = {0};
         if (stat(filepath, &st) == -1) {
-            close(conn.fd);
             fprintf(stderr, "error: stat: %s\n", strerror(errno));
-            return 1;
+            goto fail;
         }
 
         char* name = strdup(filepath_base(filepath));
@@ -1493,9 +1434,8 @@ int cmd_send(char** args, int args_len)
 
         Error err = filename_validate(name, name_len);
         if (err != NULL) {
-            close(conn.fd);
             fprintf(stderr, "error: filename_validate: %s\n", err);
-            return 1;
+            goto fail;
         }
 
         const MsgFile msg = {
@@ -1509,9 +1449,8 @@ int cmd_send(char** args, int args_len)
 
         err = send_MsgFile(conn, msg);
         if (err != NULL) {
-            close(conn.fd);
             fprintf(stderr, "error: send_MsgFile: %s\n", err);
-            return 1;
+            goto fail;
         }
     }
 
@@ -1523,16 +1462,14 @@ int cmd_send(char** args, int args_len)
         Error err = tcp_recv_all(conn.fd, header_buf.ptr, header_buf.len);
         if (err != NULL) {
             fprintf(stderr, "error: tcp_recv_all: %s\n", err);
-            close(conn.fd);
-            return 1;
+            goto fail;
         }
 
         MsgHeader header = {0};
         err = MsgHeader_deserialize(&header, header_buf);
         if (err != NULL) {
             fprintf(stderr, "error: MsgHeader_deserialize: %s\n", err);
-            close(conn.fd);
-            return 1;
+            goto fail;
         }
 
         printf("header.msg = %u\n", header.msg);
@@ -1540,25 +1477,19 @@ int cmd_send(char** args, int args_len)
 
         if (header.msg_len > UNC_MSG_LEN_MAX)  {
             fprintf(stderr, "error: msg too big\n");
-            close(conn.fd);
-            return 1;
+            goto fail;
         }
 
         err = NULL;
         switch (header.msg) {
 
         case MSG_TYPE_DONE: {
-            err = NULL;
             printf("done\n");
+            err = NULL;
         } break;
 
         case MSG_TYPE_RESUME: {
             err = cmd_send_resume(header, conn, hashes, filepath, header_buf, chunk_len);
-            if (err != NULL) {
-                close(conn.fd);
-                return 1;
-            }
-
         } break;
 
         default: {
@@ -1567,13 +1498,15 @@ int cmd_send(char** args, int args_len)
         } break;
 
         }
-        if (err != NULL) {
-            close(conn.fd);
-            return 1;
-        }
+        if (err != NULL) goto fail;
     }
 
+    // cleanup
     close(conn.fd);
+
+    // fail
+fail:
+    if (conn.fd != -1) close(conn.fd);
 
     return 0;
 }
