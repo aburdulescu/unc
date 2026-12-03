@@ -1202,7 +1202,7 @@ int cmd_recv(char** args, int args_len)
                     break;
                 }
 
-                MsgHeader header = {0};
+                header = (MsgHeader){0};
                 err = MsgHeader_deserialize(&header, header_buf);
                 if (err != NULL) {
                     fprintf(stderr, "error: MsgHeader_deserialize: %s\n", err);
@@ -1345,10 +1345,10 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
         }
 
         // update lengths since last chunk can be smaller
-        const MsgChunk msg = { .len = actual_len, .ptr = chunk };
+        const MsgChunk msg_chunk = { .len = actual_len, .ptr = chunk };
         const u32 actual_buf_len = MsgHeader_len + MsgChunk_len(actual_len);
 
-        err = send_MsgChunk(conn, msg, buf_ptr, actual_buf_len);
+        err = send_MsgChunk(conn, msg_chunk, buf_ptr, actual_buf_len);
         if (err != NULL) {
             fprintf(stderr, "error: send_MsgChunk: %s\n", err);
             break;
@@ -1369,7 +1369,7 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
             return err;
         }
 
-        MsgHeader header = {0};
+        header = (MsgHeader){0};
         err = MsgHeader_deserialize(&header, header_buf);
         if (err != NULL) {
             fprintf(stderr, "error: MsgHeader_deserialize: %s\n", err);

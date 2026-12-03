@@ -57,6 +57,7 @@ pub fn build(b: *std.Build) void {
             .flags = &[_][]const u8{
                 "-Wall",
                 "-Wextra",
+                "-Wshadow",
                 "-Werror",
                 "-pedantic",
                 "-D_POSIX_C_SOURCE=200809L",
