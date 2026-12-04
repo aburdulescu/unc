@@ -98,11 +98,17 @@ void* unc_realloc(void* p, size_t n)
 }
 
 static
-char* unc_strdup(const char* s1)
+char* unc_strndup(const char* s1, u32 n)
 {
-    char* s2 = strdup(s1);
+    char* s2 = strndup(s1, n);
     unc_assert(s2 != NULL);
     return s2;
+}
+
+static
+char* unc_strdup(const char* s1)
+{
+    return unc_strndup(s1, strlen(s1));
 }
 
 static
@@ -635,8 +641,9 @@ Error msg_file_deserialize(MsgFile* self, Buffer b)
 
     self->name_len = buffer_u32_get(&b);
     if (self->name_len == 0 || self->name_len > UNC_NAME_MAX + 1) return "bad name_len";
-    self->name = unc_malloc(self->name_len);
+    self->name = unc_malloc(self->name_len + 1);
     buffer_get_cpy(&b, (u8*)self->name, self->name_len);
+    self->name[self->name_len] = '\0';
 
     self->hashes_len = buffer_u32_get(&b);
     if (self->hashes_len > b.len / sizeof(u64)) return "bad hashes_len";
@@ -932,13 +939,12 @@ Error filename_validate(const char* name, u32 name_len)
 {
     if (name_len == 0) return "empty filename";
     if (name_len > UNC_NAME_MAX) return "filename too long";
-    if (name[name_len - 1] != '\0') return "filename not null-terminated";
     if (name[0] == '\0') return "empty filename";
     if (name[0] == '/') return "absolute path";
     if (strchr(name, '/') != NULL) return "filename contains '/'";
     if (strchr(name, '\\') != NULL) return "filename contains '\\'";
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return "filename is '.' or '..'";
-    if (strlen(name) != name_len - 1) return "filename has embedded '\\0'";
+    if (strlen(name) != name_len) return "filename has embedded '\\0'";
     for (u32 i = 0; i + 1 < name_len; i++) {
         u8 c = (u8)name[i];
         if (c < 0x20 || c == 0x7f) return "filename has control characters";
@@ -1492,7 +1498,7 @@ int cmd_send(char** args, int args_len)
         }
 
         char* name = unc_strdup(filepath_base(filepath));
-        const u32 name_len = strlen(name) + 1;
+        const u32 name_len = strlen(name);
 
         Error err = filename_validate(name, name_len);
         if (err != NULL) {
