@@ -5,8 +5,8 @@ unc send FILEPATH
 
 Build:
 
-cc -Wall -Wextra -Wshadow -Werror -Wpedantic -D_POSIX_C_SOURCE=200809L -std=c99 unc.c -o unc -g -fsanitize=undefined,address
-cc -Wall -Wextra -Wshadow -Werror -Wpedantic -D_POSIX_C_SOURCE=200809L -std=c99 unc.c -o unc -O3
+cc -Wall -Wextra -Wshadow -Werror -Wpedantic -Wformat=2 -Wvla -Wnull-dereference -Wstrict-prototypes -Wmissing-prototypes -Wold-style-definition -Wundef -Wwrite-strings -Wpointer-arith -Wswitch-enum -Wimplicit-fallthrough -Wdouble-promotion -Wfloat-equal -D_POSIX_C_SOURCE=200809L -std=c99 unc.c -o unc -g -fsanitize=undefined,address
+cc -Wall -Wextra -Wshadow -Werror -Wpedantic -Wformat=2 -Wvla -Wnull-dereference -Wstrict-prototypes -Wmissing-prototypes -Wold-style-definition -Wundef -Wwrite-strings -Wpointer-arith -Wswitch-enum -Wimplicit-fallthrough -Wdouble-promotion -Wfloat-equal -D_POSIX_C_SOURCE=200809L -std=c99 unc.c -o unc -O3 -D_FORTIFY_SOURCE=2 -fstack-protector-strong
 zig build
 
 Test:
