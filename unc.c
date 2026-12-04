@@ -64,8 +64,10 @@ void unc_assert_fail(const char *expr, const char *file, int line, const char *f
 
 #define unc_assert(x) ((void)((x) || (unc_assert_fail(#x, __FILE__, __LINE__, __func__), 0)))
 
-#define UNC_PATH_MAX 4096
-#define UNC_NAME_MAX 255
+enum {
+    UNC_PATH_MAX = 4096,
+    UNC_NAME_MAX = 255,
+};
 
 static const u32 UNC_PROTOCOL_VERSION = 1;
 static const u32 UNC_MSG_LEN_MAX = 32 * 1024 * 1024;
@@ -515,7 +517,36 @@ typedef struct MsgHeader {
     u32 msg_len;
 } MsgHeader;
 
-static const u32 msg_header_len = sizeof(u8) + sizeof(u32);
+typedef struct MsgHandshake {
+    u32 version;
+    u64 num_files;
+} MsgHandshake;
+
+typedef struct MsgFile {
+    u64 size;
+    u32 chunk_len;
+
+    u32 name_len; // must include \0
+    char* name;
+
+    u32 hashes_len;
+    u64* hashes;
+} MsgFile;
+
+typedef struct MsgResume {
+    u64 index;
+} MsgResume;
+
+typedef struct MsgChunk {
+    u32 len;
+    u8* ptr;
+} MsgChunk;
+
+enum {
+    msg_header_len = sizeof(u8) + sizeof(u32),
+    msg_handshake_len = sizeof(u32) + sizeof(u64),
+    msg_resume_len = sizeof(u64),
+};
 
 static
 void msg_header_serialize(MsgHeader self, Buffer* b)
@@ -532,13 +563,6 @@ Error msg_header_deserialize(MsgHeader* self, Buffer b)
     return buffer_done(b);
 }
 
-typedef struct MsgHandshake {
-    u32 version;
-    u64 num_files;
-} MsgHandshake;
-
-static const u32 msg_handshake_len = sizeof(u32) + sizeof(u64);
-
 static
 void msg_handshake_serialize(MsgHandshake self, Buffer* b)
 {
@@ -553,17 +577,6 @@ Error msg_handshake_deserialize(MsgHandshake* self, Buffer b)
     self->num_files = buffer_u64_get(&b);
     return buffer_done(b);
 }
-
-typedef struct MsgFile {
-    u64 size;
-    u32 chunk_len;
-
-    u32 name_len; // must include \0
-    char* name;
-
-    u32 hashes_len;
-    u64* hashes;
-} MsgFile;
 
 static
 u32 msg_file_len(u32 name_len, u32 hashes_len)
@@ -608,12 +621,6 @@ Error msg_file_deserialize(MsgFile* self, Buffer b)
     return buffer_done(b);
 }
 
-typedef struct MsgResume {
-    u64 index;
-} MsgResume;
-
-static const u32 msg_resume_len = sizeof(u64);
-
 static
 void msg_resume_serialize(MsgResume self, Buffer* b)
 {
@@ -626,11 +633,6 @@ Error msg_resume_deserialize(MsgResume* self, Buffer b)
     self->index = buffer_u64_get(&b);
     return b.err;
 }
-
-typedef struct MsgChunk {
-    u32 len;
-    u8* ptr;
-} MsgChunk;
 
 static
 u32 msg_chunk_len(u32 len)
@@ -660,7 +662,7 @@ static
 Error send_msg(TcpConnection conn, MsgType msg)
 {
     const u32 buf_len = msg_header_len;
-    u8* buf_ptr = malloc(buf_len);
+    u8 buf_ptr[buf_len];
     {
         Buffer buf = { .len = buf_len, .ptr = buf_ptr };
         const MsgHeader header = { .msg = msg, .msg_len = 0 };
@@ -675,7 +677,7 @@ Error send_msg_handshake(TcpConnection conn, MsgHandshake msg)
 {
     const u32 msg_len = msg_handshake_len;
     const u32 buf_len = msg_header_len + msg_len;
-    u8* buf_ptr = malloc(buf_len);
+    u8 buf_ptr[buf_len];
     {
         Buffer buf = { .len = buf_len, .ptr = buf_ptr };
         const MsgHeader header = { .msg = MSG_TYPE_HANDSHAKE, .msg_len = msg_len };
@@ -691,7 +693,7 @@ Error send_msg_resume(TcpConnection conn, MsgResume msg)
 {
     const u32 msg_len = msg_resume_len;
     const u32 buf_len = msg_header_len + msg_len;
-    u8* buf_ptr = malloc(buf_len);
+    u8 buf_ptr[buf_len];
     {
         Buffer buf = { .len = buf_len, .ptr = buf_ptr };
         const MsgHeader header = { .msg = MSG_TYPE_RESUME, .msg_len = msg_len };
