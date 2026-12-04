@@ -59,7 +59,7 @@ pub fn build(b: *std.Build) void {
                 "-Wextra",
                 "-Wshadow",
                 "-Werror",
-                "-pedantic",
+                "-Wpedantic",
                 "-D_POSIX_C_SOURCE=200809L",
                 "-std=c99",
             },

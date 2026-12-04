@@ -640,7 +640,7 @@ Error msg_file_deserialize(MsgFile* self, Buffer b)
     if (self->chunk_len == 0 || self->chunk_len > UNC_CHUNK_LEN_MAX) return "bad chunk_len";
 
     self->name_len = buffer_u32_get(&b);
-    if (self->name_len == 0 || self->name_len > UNC_NAME_MAX + 1) return "bad name_len";
+    if (self->name_len == 0 || self->name_len > UNC_NAME_MAX) return "bad name_len";
     self->name = unc_malloc(self->name_len + 1);
     buffer_get_cpy(&b, (u8*)self->name, self->name_len);
     self->name[self->name_len] = '\0';
@@ -945,7 +945,7 @@ Error filename_validate(const char* name, u32 name_len)
     if (strchr(name, '\\') != NULL) return "filename contains '\\'";
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return "filename is '.' or '..'";
     if (strlen(name) != name_len) return "filename has embedded '\\0'";
-    for (u32 i = 0; i + 1 < name_len; i++) {
+    for (u32 i = 0; i < name_len; i += 1) {
         u8 c = (u8)name[i];
         if (c < 0x20 || c == 0x7f) return "filename has control characters";
     }
