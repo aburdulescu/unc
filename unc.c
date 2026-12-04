@@ -82,9 +82,33 @@ static const u32 UNC_CHUNK_LEN_MAX = 16 * 1024 * 1024;
 typedef const char* Error;
 
 static
+void* unc_malloc(size_t n)
+{
+    void* p = malloc(n ? n : 1);   // malloc(0) may legally return NULL
+    unc_assert(p != NULL);
+    return p;
+}
+
+static
+void* unc_realloc(void* p, size_t n)
+{
+    p = realloc(p, n ? n : 1);
+    unc_assert(p != NULL);
+    return p;
+}
+
+static
+char* unc_strdup(const char* s1)
+{
+    char* s2 = strdup(s1);
+    unc_assert(s2 != NULL);
+    return s2;
+}
+
+static
 Error error_from_errno(int e)
 {
-    char* s = strdup(strerror(e));
+    char* s = unc_strdup(strerror(e));
     unc_assert(s != NULL);
     return s;
 }
@@ -101,22 +125,6 @@ static
 double time_delta(i64 t0)
 {
     return (double)(time_now() - t0) / 1000.0 / 1000.0; // ms
-}
-
-static
-void* unc_malloc(size_t n)
-{
-    void* p = malloc(n ? n : 1);   // malloc(0) may legally return NULL
-    unc_assert(p != NULL);
-    return p;
-}
-
-static
-void* unc_realloc(void* p, size_t n)
-{
-    p = realloc(p, n ? n : 1);
-    unc_assert(p != NULL);
-    return p;
 }
 
 typedef struct IpString {
@@ -1485,11 +1493,7 @@ int cmd_send(char** args, int args_len)
             goto fail;
         }
 
-        char* name = strdup(filepath_base(filepath));
-        if (name == NULL) {
-            fprintf(stderr, "error: failed to dup file name: out of memory\n");
-            goto fail;
-        }
+        char* name = unc_strdup(filepath_base(filepath));
         const u32 name_len = strlen(name) + 1;
 
         Error err = filename_validate(name, name_len);
