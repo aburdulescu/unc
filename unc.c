@@ -543,9 +543,9 @@ typedef struct MsgChunk {
 } MsgChunk;
 
 enum {
-    msg_header_len = sizeof(u8) + sizeof(u32),
-    msg_handshake_len = sizeof(u32) + sizeof(u64),
-    msg_resume_len = sizeof(u64),
+    MSG_HEADER_LEN = sizeof(u8) + sizeof(u32),
+    MSG_HANDSHAKE_LEN = sizeof(u32) + sizeof(u64),
+    MSG_RESUME_LEN = sizeof(u64),
 };
 
 static
@@ -661,7 +661,7 @@ Error msg_chunk_deserialize(MsgChunk* self, Buffer b)
 static
 Error send_msg(TcpConnection conn, MsgType msg)
 {
-    const u32 buf_len = msg_header_len;
+    const u32 buf_len = MSG_HEADER_LEN;
     u8 buf_ptr[buf_len];
     {
         Buffer buf = { .len = buf_len, .ptr = buf_ptr };
@@ -675,8 +675,8 @@ Error send_msg(TcpConnection conn, MsgType msg)
 static
 Error send_msg_handshake(TcpConnection conn, MsgHandshake msg)
 {
-    const u32 msg_len = msg_handshake_len;
-    const u32 buf_len = msg_header_len + msg_len;
+    const u32 msg_len = MSG_HANDSHAKE_LEN;
+    const u32 buf_len = MSG_HEADER_LEN + msg_len;
     u8 buf_ptr[buf_len];
     {
         Buffer buf = { .len = buf_len, .ptr = buf_ptr };
@@ -691,8 +691,8 @@ Error send_msg_handshake(TcpConnection conn, MsgHandshake msg)
 static
 Error send_msg_resume(TcpConnection conn, MsgResume msg)
 {
-    const u32 msg_len = msg_resume_len;
-    const u32 buf_len = msg_header_len + msg_len;
+    const u32 msg_len = MSG_RESUME_LEN;
+    const u32 buf_len = MSG_HEADER_LEN + msg_len;
     u8 buf_ptr[buf_len];
     {
         Buffer buf = { .len = buf_len, .ptr = buf_ptr };
@@ -717,7 +717,7 @@ Error send_msg_chunk(TcpConnection conn, MsgChunk msg, u8* buf_ptr, u32 buf_len)
 {
     // get buffer from outside
     {
-        const u32 msg_len = buf_len - msg_header_len;
+        const u32 msg_len = buf_len - MSG_HEADER_LEN;
         Buffer buf = { .len = buf_len, .ptr = buf_ptr };
         const MsgHeader header = { .msg = MSG_TYPE_CHUNK, .msg_len = msg_len };
         msg_header_serialize(header, &buf);
@@ -731,7 +731,7 @@ static
 Error send_msg_file(TcpConnection conn, MsgFile msg)
 {
     const u32 msg_len = msg_file_len(msg.name_len, msg.hashes_len);
-    const u32 buf_len = msg_header_len + msg_len;
+    const u32 buf_len = MSG_HEADER_LEN + msg_len;
     u8* buf_ptr = malloc(buf_len);
     {
         Buffer buf = { .len = buf_len, .ptr = buf_ptr };
@@ -741,6 +741,36 @@ Error send_msg_file(TcpConnection conn, MsgFile msg)
         if (buf.err != NULL) return buf.err;
     }
     return tcp_send_all(conn.fd, buf_ptr, buf_len);
+}
+
+static
+Error recv_msg(TcpConnection conn, MsgType want, u32 msg_len_max, const Buffer* payload_buf, Buffer* payload)
+{
+    u8 header_buf[MSG_HEADER_LEN];
+    Error err = tcp_recv_all(conn.fd, header_buf, sizeof(header_buf));
+    if (err) return err;
+
+    MsgHeader header = {0};
+    err = msg_header_deserialize(&header, (Buffer){ .ptr = header_buf, .len = sizeof(header_buf) });
+    if (err) return err;
+
+    if (want != MSG_TYPE_UNKNOWN && header.msg != want) return "unexpected message";
+    if (header.msg_len > msg_len_max) return "message too big";
+
+    u8* buf = NULL;
+    if (payload_buf == NULL) {
+        buf = malloc(header.msg_len);
+    } else {
+        if (header.msg_len > payload_buf->len) return "msg len bigger than given buffer";
+        buf = payload_buf->ptr;
+    }
+
+    err = tcp_recv_all(conn.fd, buf, header.msg_len);
+    if (err) return err;
+
+    *payload = (Buffer){ .ptr = buf, .len = header.msg_len };
+
+    return NULL;
 }
 
 typedef struct Hashes {
@@ -1004,46 +1034,21 @@ int cmd_recv(char** args, int args_len)
         goto fail;
     }
 
-    const u32 header_buf_len = msg_header_len;
-    Buffer header_buf = { .len = header_buf_len, .ptr = malloc(header_buf_len) };
-
     // handshake
     {
-        err = tcp_recv_all(conn.fd, header_buf.ptr, header_buf.len);
-        if (err != NULL) {
-            fprintf(stderr, "error: tcp_recv_all(header): %s\n", err);
-            goto fail;
-        }
-
-        MsgHeader header = {0};
-        err = msg_header_deserialize(&header, header_buf);
-        if (err != NULL) {
-            fprintf(stderr, "error: msg_header_deserialize: %s\n", err);
-            goto fail;
-        }
-
-        if (header.msg != MSG_TYPE_HANDSHAKE)  {
-            fprintf(stderr, "error: received unexpected msg: %d\n", header.msg);
-            goto fail;
-        }
-
-        if (header.msg_len > UNC_MSG_LEN_MAX)  {
-            fprintf(stderr, "error: msg too big\n");
-            goto fail;
-        }
-
-        Buffer msg_buf = { .len = header.msg_len, .ptr = malloc(header.msg_len) };
-        err = tcp_recv_all(conn.fd, msg_buf.ptr, msg_buf.len);
-        if (err != NULL) {
-            fprintf(stderr, "error: tcp_recv_all(msg): %s\n", err);
-            goto fail;
-        }
-
         MsgHandshake msg = {0};
-        err = msg_handshake_deserialize(&msg, msg_buf);
-        if (err != NULL) {
-            fprintf(stderr, "error: msg_handshake_deserialize: %s\n", err);
-            goto fail;
+        {
+            Buffer payload = {0};
+            err = recv_msg(conn, MSG_TYPE_HANDSHAKE, MSG_HANDSHAKE_LEN, NULL, &payload);
+            if (err != NULL) {
+                fprintf(stderr, "error: recv(handshake): %s\n", err);
+                goto fail;
+            }
+            err = msg_handshake_deserialize(&msg, payload);
+            if (err != NULL) {
+                fprintf(stderr, "error: msg_handshake_deserialize: %s\n", err);
+                goto fail;
+            }
         }
 
         if (msg.version != UNC_PROTOCOL_VERSION) {
@@ -1054,41 +1059,19 @@ int cmd_recv(char** args, int args_len)
 
     // file
     {
-        err = tcp_recv_all(conn.fd, header_buf.ptr, header_buf.len);
-        if (err != NULL) {
-            fprintf(stderr, "error: tcp_recv_all(header): %s\n", err);
-            goto fail;
-        }
-
-        MsgHeader header = {0};
-        err = msg_header_deserialize(&header, header_buf);
-        if (err != NULL) {
-            fprintf(stderr, "error: msg_header_deserialize: %s\n", err);
-            goto fail;
-        }
-
-        if (header.msg != MSG_TYPE_FILE)  {
-            fprintf(stderr, "error: received unexpected msg: %d\n", header.msg);
-            goto fail;
-        }
-
-        if (header.msg_len > UNC_MSG_LEN_MAX)  {
-            fprintf(stderr, "error: msg too big\n");
-            goto fail;
-        }
-
-        Buffer msg_buf = { .len = header.msg_len, .ptr = malloc(header.msg_len) };
-        err = tcp_recv_all(conn.fd, msg_buf.ptr, msg_buf.len);
-        if (err != NULL) {
-            fprintf(stderr, "error: tcp_recv_all(msg): %s\n", err);
-            goto fail;
-        }
-
         MsgFile msg_file = {0};
-        err = msg_file_deserialize(&msg_file, msg_buf);
-        if (err != NULL) {
-            fprintf(stderr, "error: msg_file_deserialize: %s\n", err);
-            goto fail;
+        {
+            Buffer payload = {0};
+            err = recv_msg(conn, MSG_TYPE_FILE, UNC_MSG_LEN_MAX, NULL, &payload);
+            if (err != NULL) {
+                fprintf(stderr, "error: recv(file): %s\n", err);
+                goto fail;
+            }
+            err = msg_file_deserialize(&msg_file, payload);
+            if (err != NULL) {
+                fprintf(stderr, "error: msg_file_deserialize: %s\n", err);
+                goto fail;
+            }
         }
 
         // check size, chunk_len and hashes_len
@@ -1228,45 +1211,21 @@ int cmd_recv(char** args, int args_len)
                 goto fail;
             }
 
-            const u32 msg_chunk_len_max = msg_chunk_len(msg_file.chunk_len);
-            u8* msg_chunk_buf_ptr = malloc(msg_chunk_len_max);
+            const u32 msg_chunk_buf_len = msg_chunk_len(msg_file.chunk_len);
+            u8* msg_chunk_buf_ptr = malloc(msg_chunk_buf_len);
+            Buffer msg_chunk_buf = {.len = msg_chunk_buf_len, .ptr = msg_chunk_buf_ptr };
 
             err = NULL;
             for (u64 i = result.index; i < msg_file.hashes_len; i += 1) {
-                err = tcp_recv_all(conn.fd, header_buf.ptr, header_buf.len);
+                Buffer payload = {0};
+                err = recv_msg(conn, MSG_TYPE_CHUNK, msg_chunk_buf_len, &msg_chunk_buf, &payload);
                 if (err != NULL) {
-                    fprintf(stderr, "error: tcp_recv_all(header): %s\n", err);
-                    break;
-                }
-
-                header = (MsgHeader){0};
-                err = msg_header_deserialize(&header, header_buf);
-                if (err != NULL) {
-                    fprintf(stderr, "error: msg_header_deserialize: %s\n", err);
-                    break;
-                }
-
-                if (header.msg != MSG_TYPE_CHUNK)  {
-                    fprintf(stderr, "error: received unexpected msg: %d\n", header.msg);
-                    err = "unexpected msg";
-                    break;
-                }
-
-                if (header.msg_len > msg_chunk_len_max) {
-                    fprintf(stderr, "error: chunk frame too big: %" PRIu32 " > %" PRIu32 "\n", header.msg_len, msg_chunk_len_max);
-                    err = "chunk frame too big";
-                    break;
-                }
-
-                Buffer msg_chunk_buf = { .len = header.msg_len, .ptr = msg_chunk_buf_ptr };
-                err = tcp_recv_all(conn.fd, msg_chunk_buf.ptr, msg_chunk_buf.len);
-                if (err != NULL) {
-                    fprintf(stderr, "error: tcp_recv_all(msg): %s\n", err);
+                    fprintf(stderr, "error: recv(chunk): %s\n", err);
                     break;
                 }
 
                 MsgChunk msg_chunk = {0};
-                err = msg_chunk_deserialize(&msg_chunk, msg_chunk_buf);
+                err = msg_chunk_deserialize(&msg_chunk, payload);
                 if (err != NULL) {
                     fprintf(stderr, "error: msg_chunk_deserialize: %s\n", err);
                     break;
@@ -1369,9 +1328,9 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
     // basically write the chunk directly to the serialized buffer
 
     const u32 msg_len = msg_chunk_len(chunk_len);
-    const u32 buf_len = msg_header_len + msg_len;
+    const u32 buf_len = MSG_HEADER_LEN + msg_len;
     u8* buf_ptr = malloc(buf_len);
-    u8* chunk = buf_ptr + msg_header_len + sizeof(u32); // write chunk in place
+    u8* chunk = buf_ptr + MSG_HEADER_LEN + sizeof(u32); // write chunk in place
 
     err = NULL;
     for (u64 i = msg.index; i < hashes.len; i += 1) {
@@ -1391,7 +1350,7 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
 
         // update lengths since last chunk can be smaller
         const MsgChunk msg_chunk = { .len = actual_len, .ptr = chunk };
-        const u32 actual_buf_len = msg_header_len + msg_chunk_len(actual_len);
+        const u32 actual_buf_len = MSG_HEADER_LEN + msg_chunk_len(actual_len);
 
         err = send_msg_chunk(conn, msg_chunk, buf_ptr, actual_buf_len);
         if (err != NULL) {
@@ -1519,8 +1478,8 @@ int cmd_send(char** args, int args_len)
         }
     }
 
-    const u32 header_buf_len = msg_header_len;
-    Buffer header_buf = { .len = header_buf_len, .ptr = malloc(header_buf_len) };
+    u8 header_buf_ptr[MSG_HEADER_LEN];
+    Buffer header_buf = { .len = sizeof(header_buf_ptr), .ptr = header_buf_ptr };
 
     // response
     {
