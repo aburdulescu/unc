@@ -1537,6 +1537,27 @@ fail:
     return 1;
 }
 
+
+// TODO:
+
+/*
+  Today's order: sender hashes everything, sends every hash, receiver compares against its copy, answers RESUME(i), sender reads again from chunk i.
+
+  Proposal:
+  Sender: FILE(name, size, chunk_len), no hashes.
+  Receiver: hashes the chunks of its existing .part or file (it has to read them today too) and sends HAVE(hashes of my chunks), an empty list if it has nothing.
+  Sender: reads chunk 0, hashes it, compares with HAVE[0]. While they match, it moves on without sending. At the first difference (or the end of HAVE) it sends RESUME_AT(i), then streams every chunk from there as CHUNK(index, hash, data).
+  Receiver: checks each chunk against the hash inside its own frame and writes it at index × chunk_len.
+
+  Benefits:
+  A new file starts sending immediately, since HAVE is empty.
+  The sender reads the source once. hash_file, the Hashes type and the up-front pass disappear from the sender.
+  No message holds a list proportional to the sender's file, so the 2 TiB ceiling goes away. HAVE is proportional to what the receiver has, so it can be sent in several messages.
+  The size checks get simpler: the receiver computes the chunk count from size and checks each frame's index and length.
+  The cost. When resuming, a hash list travels from receiver to sender instead of the other way: same size.
+*/
+
+
 int main(int argc, char** argv)
 {
     const int args_len = argc - 1;
