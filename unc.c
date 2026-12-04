@@ -254,6 +254,7 @@ Error tcp_dial(TcpConnection* self, const char* address, int port, int timeout_m
     }
 
     freeaddrinfo(res);
+
     return "failed to create socket";
 }
 
@@ -856,6 +857,10 @@ Error filename_validate(const char* name, u32 name_len)
     if (strchr(name, '\\') != NULL) return "filename contains '\\'";
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return "filename is '.' or '..'";
     if (strlen(name) != name_len - 1) return "filename has embedded '\\0'";
+    for (u32 i = 0; i + 1 < name_len; i++) {
+        u8 c = (u8)name[i];
+        if (c < 0x20 || c == 0x7f) return "filename has control characters";
+    }
     return NULL;
 }
 
@@ -955,9 +960,6 @@ int cmd_recv(char** args, int args_len)
     const int port = 10224;
 
     TcpListener listener = {.fd = -1};
-    TcpConnection conn = {.fd = -1};
-    int fd_part = -1;
-
     Error err = tcp_listen(&listener, address, port);
     if (err != NULL) {
         fprintf(stderr, "error: tcp_listen: %s\n", err);
@@ -966,11 +968,17 @@ int cmd_recv(char** args, int args_len)
 
     printf("listening on %s:%d\n", address, port);
 
+    TcpConnection conn = {.fd = -1};
     int rc = tcp_accept(listener, &conn);
     if (rc != 0) {
         fprintf(stderr, "error: tcp_accept: %s\n", strerror(rc));
-        goto fail;
+        close(listener.fd);
+        return 1;
     }
+
+    close(listener.fd);
+
+    int fd_part = -1;
 
     err = tcp_set_nonblocking(conn.fd);
     if (err != NULL) {
@@ -1291,7 +1299,6 @@ int cmd_recv(char** args, int args_len)
     // cleanup
     if (fd_part != -1) close(fd_part);
     if (conn.fd != -1) close(conn.fd);
-    if (listener.fd != -1) close(listener.fd);
 
     return 0;
 
@@ -1299,7 +1306,6 @@ int cmd_recv(char** args, int args_len)
 fail:
     if (fd_part != -1) close(fd_part);
     if (conn.fd != -1) close(conn.fd);
-    if (listener.fd != -1) close(listener.fd);
 
     return 1;
 }
