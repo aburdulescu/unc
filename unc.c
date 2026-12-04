@@ -387,6 +387,14 @@ typedef struct Buffer {
 } Buffer;
 
 static
+Error buffer_done(Buffer b)
+{
+    if (b.err != NULL) return b.err;
+    if (b.len != 0) return "trailing bytes";
+    return NULL;
+}
+
+static
 void buffer_u8_put(Buffer* self, u32 v)
 {
     const u32 n = sizeof(u8);
@@ -513,7 +521,7 @@ Error msg_header_deserialize(MsgHeader* self, Buffer b)
 {
     self->msg = buffer_u8_get(&b);
     self->msg_len = buffer_u32_get(&b);
-    return b.err;
+    return buffer_done(b);
 }
 
 typedef struct MsgHandshake {
@@ -535,7 +543,7 @@ Error msg_handshake_deserialize(MsgHandshake* self, Buffer b)
 {
     self->version = buffer_u32_get(&b);
     self->num_files = buffer_u64_get(&b);
-    return b.err;
+    return buffer_done(b);
 }
 
 typedef struct MsgFile {
@@ -589,7 +597,7 @@ Error msg_file_deserialize(MsgFile* self, Buffer b)
         self->hashes[i] = buffer_u64_get(&b);
     }
 
-    return b.err;
+    return buffer_done(b);
 }
 
 typedef struct MsgResume {
@@ -637,7 +645,7 @@ Error msg_chunk_deserialize(MsgChunk* self, Buffer b)
     self->len = buffer_u32_get(&b);
     // zero copy, need only the ptr
     buffer_get_ptr(&b, &self->ptr, self->len);
-    return b.err;
+    return buffer_done(b);
 }
 
 static
