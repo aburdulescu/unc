@@ -108,9 +108,7 @@ char* unc_strdup(const char* s1)
 static
 Error error_from_errno(int e)
 {
-    char* s = unc_strdup(strerror(e));
-    unc_assert(s != NULL);
-    return s;
+    return unc_strdup(strerror(e));
 }
 
 static
