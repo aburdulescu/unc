@@ -897,6 +897,7 @@ Error chunk_write(int fd, const u8* chunk, u32 chunk_len)
 
     while (n < chunk_len) {
         ssize_t nw = write(fd, chunk + n, chunk_len - n);
+
         if (nw == 0) return "write returned 0";
 
         if (nw > 0) {
@@ -1485,7 +1486,10 @@ int cmd_send(char** args, int args_len)
         }
 
         char* name = strdup(filepath_base(filepath));
-        unc_assert(name != NULL);
+        if (name == NULL) {
+            fprintf(stderr, "error: failed to dup file name: out of memory\n");
+            goto fail;
+        }
         const u32 name_len = strlen(name) + 1;
 
         Error err = filename_validate(name, name_len);
