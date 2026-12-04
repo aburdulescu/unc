@@ -45,7 +45,6 @@
 #define XXH_INLINE_ALL
 #include "xxhash.h"
 
-typedef const char* Error;
 typedef uint8_t  u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
@@ -55,6 +54,7 @@ typedef int16_t  i16;
 typedef int32_t  i32;
 typedef int64_t  i64;
 
+__attribute__((noreturn))
 static
 void unc_assert_fail(const char *expr, const char *file, int line, const char *func)
 {
@@ -72,6 +72,14 @@ static const u32 UNC_MSG_LEN_MAX = 32 * 1024 * 1024;
 static const u32 UNC_TCP_WAIT_TIMEOUT_MS = 60000;
 static const u32 UNC_TCP_CONNECT_TIMEOUT_MS = 5000;
 static const u32 UNC_CHUNK_LEN_MAX = 16 * 1024 * 1024;
+
+typedef const char* Error;
+
+static
+Error error_from_errno(int e)
+{
+    return strdup(strerror(e));
+}
 
 static
 i64 time_now(void)
@@ -272,7 +280,7 @@ Error tcp_wait(int fd, short events)
         if (rc == 0) return "wait timeout";
         if (rc < 0) {
             if (errno == EINTR) continue;
-            return strerror(errno);
+            return error_from_errno(errno);
         }
         if (pfd.revents & POLLNVAL) return "invalid socket";
         if (pfd.revents & POLLERR) {
@@ -300,7 +308,7 @@ Error tcp_recv_all(int fd, void* buffer, size_t size)
         ssize_t n = recv(fd, p, remaining, 0);
         if (n < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            return strerror(errno);
+            return error_from_errno(errno);
         }
 
         if (n == 0) return "connection closed";
@@ -325,7 +333,7 @@ Error tcp_send_all(int fd, const void* buffer, size_t size)
         ssize_t n = send(fd, p, remaining, MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            return strerror(errno);
+            return error_from_errno(errno);
         }
 
         if (n == 0) return "connection closed";
@@ -341,8 +349,8 @@ static
 Error tcp_set_nonblocking(int fd)
 {
     int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0) return strerror(errno);
-    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return strerror(errno);
+    if (flags < 0) return error_from_errno(errno);
+    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return error_from_errno(errno);
     return NULL;
 }
 
@@ -395,7 +403,7 @@ Error buffer_done(Buffer b)
 }
 
 static
-void buffer_u8_put(Buffer* self, u32 v)
+void buffer_u8_put(Buffer* self, u8 v)
 {
     const u32 n = sizeof(u8);
     if (self->err != NULL) return;
@@ -765,7 +773,7 @@ static
 Error hash_file(const char* filepath, u8* chunk, u32 chunk_len, Hashes* hashes)
 {
     int fd = open(filepath, O_RDONLY, 0);
-    if (fd == -1) return strerror(errno);
+    if (fd == -1) return error_from_errno(errno);
 
     for (;;) {
         size_t n = 0;
@@ -782,7 +790,7 @@ Error hash_file(const char* filepath, u8* chunk, u32 chunk_len, Hashes* hashes)
 
             if (nr == -1) {
                 close(fd);
-                return strerror(errno);
+                return error_from_errno(errno);
             }
 
             break; // EOF
@@ -815,7 +823,7 @@ Error chunk_read(int fd, u8* chunk, u32 chunk_len, u32* actual_size)
         // try again if interrupted
         if (nr == -1 && errno == EINTR) continue;
 
-        if (nr == -1) return strerror(errno);
+        if (nr == -1) return error_from_errno(errno);
 
         break; // EOF
     }
@@ -840,7 +848,7 @@ Error chunk_write(int fd, const u8* chunk, u32 chunk_len)
         // try again if interrupted
         if (nw == -1 && errno == EINTR) continue;
 
-        if (nw == -1) return strerror(errno);
+        if (nw == -1) return error_from_errno(errno);
     }
 
     return NULL;
@@ -915,25 +923,25 @@ Error file_sync(const char* base_dir, int fd, u64 size, const char* src, const c
 {
     if (ftruncate(fd, size) == -1) {
         fprintf(stderr, "error: ftruncate: %s\n", strerror(errno));
-        return strerror(errno);
+        return error_from_errno(errno);
     }
     if (fsync(fd) == -1) {
         fprintf(stderr, "error: fsync: %s\n", strerror(errno));
-        return strerror(errno);
+        return error_from_errno(errno);
     }
     if (rename(src, dst) == -1) {
         fprintf(stderr, "error: rename: %s\n", strerror(errno));
-        return strerror(errno);
+        return error_from_errno(errno);
     }
     int dir_fd = open(base_dir, O_RDONLY | O_DIRECTORY);
     if (dir_fd == -1) {
         fprintf(stderr, "error: open(dir): %s\n", strerror(errno));
-        return strerror(errno);
+        return error_from_errno(errno);
     }
     if (fsync(dir_fd) == -1) {
         fprintf(stderr, "error: fsync(dir): %s\n", strerror(errno));
         close(dir_fd);
-        return strerror(errno);
+        return error_from_errno(errno);
     }
     close(dir_fd);
     return NULL;
@@ -1289,11 +1297,11 @@ int cmd_recv(char** args, int args_len)
 
             err = file_sync(files_dir, fd_part, msg_file.size, path_part, path_full);
             if (err != NULL) {
-                fprintf(stderr, "error: sync_file: %s\n", err);
+                fprintf(stderr, "error: file_sync: %s\n", err);
                 goto fail;
             }
 
-            fprintf(stderr, "file was transfered\n");
+            fprintf(stderr, "file was transferred\n");
 
             // send DONE
             err = send_msg(conn, MSG_TYPE_DONE);
@@ -1345,7 +1353,7 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
     int fd = open(filepath, O_RDONLY, 0);
     if (fd == -1) {
         fprintf(stderr, "error: open: %s\n", strerror(errno));
-        return strerror(errno);
+        return error_from_errno(errno);
     }
 
     if (lseek(fd, msg.index * chunk_len, SEEK_SET) == -1) {
