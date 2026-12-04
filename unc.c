@@ -661,8 +661,8 @@ Error msg_chunk_deserialize(MsgChunk* self, Buffer b)
 static
 Error send_msg(TcpConnection conn, MsgType msg)
 {
-    const u32 buf_len = MSG_HEADER_LEN;
-    u8 buf_ptr[buf_len];
+    u8 buf_ptr[MSG_HEADER_LEN];
+    const u32 buf_len = sizeof(buf_ptr);
     {
         Buffer buf = { .len = buf_len, .ptr = buf_ptr };
         const MsgHeader header = { .msg = msg, .msg_len = 0 };
@@ -676,8 +676,8 @@ static
 Error send_msg_handshake(TcpConnection conn, MsgHandshake msg)
 {
     const u32 msg_len = MSG_HANDSHAKE_LEN;
-    const u32 buf_len = MSG_HEADER_LEN + msg_len;
-    u8 buf_ptr[buf_len];
+    u8 buf_ptr[MSG_HEADER_LEN + MSG_HANDSHAKE_LEN];
+    const u32 buf_len = sizeof(buf_ptr);
     {
         Buffer buf = { .len = buf_len, .ptr = buf_ptr };
         const MsgHeader header = { .msg = MSG_TYPE_HANDSHAKE, .msg_len = msg_len };
@@ -692,8 +692,8 @@ static
 Error send_msg_resume(TcpConnection conn, MsgResume msg)
 {
     const u32 msg_len = MSG_RESUME_LEN;
-    const u32 buf_len = MSG_HEADER_LEN + msg_len;
-    u8 buf_ptr[buf_len];
+    u8 buf_ptr[MSG_HEADER_LEN + MSG_RESUME_LEN];
+    const u32 buf_len = sizeof(buf_ptr);
     {
         Buffer buf = { .len = buf_len, .ptr = buf_ptr };
         const MsgHeader header = { .msg = MSG_TYPE_RESUME, .msg_len = msg_len };
