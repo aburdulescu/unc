@@ -25,6 +25,10 @@
 // force file offsets to 64 bits
 #define _FILE_OFFSET_BITS 64
 
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#endif
+
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
@@ -80,7 +84,9 @@ typedef const char* Error;
 static
 Error error_from_errno(int e)
 {
-    return strdup(strerror(e));
+    char* s = strdup(strerror(e));
+    unc_assert(s != NULL);
+    return s;
 }
 
 static
@@ -95,6 +101,22 @@ static
 double time_delta(i64 t0)
 {
     return (double)(time_now() - t0) / 1000.0 / 1000.0; // ms
+}
+
+static
+void* unc_malloc(size_t n)
+{
+    void* p = malloc(n ? n : 1);   // malloc(0) may legally return NULL
+    unc_assert(p != NULL);
+    return p;
+}
+
+static
+void* unc_realloc(void* p, size_t n)
+{
+    p = realloc(p, n ? n : 1);
+    unc_assert(p != NULL);
+    return p;
 }
 
 typedef struct IpString {
@@ -607,13 +629,13 @@ Error msg_file_deserialize(MsgFile* self, Buffer b)
 
     self->name_len = buffer_u32_get(&b);
     if (self->name_len == 0 || self->name_len > UNC_NAME_MAX + 1) return "bad name_len";
-    self->name = malloc(self->name_len);
+    self->name = unc_malloc(self->name_len);
     buffer_get_cpy(&b, (u8*)self->name, self->name_len);
 
     self->hashes_len = buffer_u32_get(&b);
     if (self->hashes_len > b.len / sizeof(u64)) return "bad hashes_len";
 
-    self->hashes = malloc(sizeof(u64) * self->hashes_len);
+    self->hashes = unc_malloc(sizeof(u64) * self->hashes_len);
     for (u64 i = 0; i < self->hashes_len; i += 1) {
         self->hashes[i] = buffer_u64_get(&b);
     }
@@ -732,7 +754,7 @@ Error send_msg_file(TcpConnection conn, MsgFile msg)
 {
     const u32 msg_len = msg_file_len(msg.name_len, msg.hashes_len);
     const u32 buf_len = MSG_HEADER_LEN + msg_len;
-    u8* buf_ptr = malloc(buf_len);
+    u8* buf_ptr = unc_malloc(buf_len);
     {
         Buffer buf = { .len = buf_len, .ptr = buf_ptr };
         const MsgHeader header = { .msg = MSG_TYPE_FILE, .msg_len = msg_len };
@@ -762,7 +784,7 @@ Error recv_msg(TcpConnection conn, MsgType want, u32 msg_len_max, const Buffer* 
 
     u8* buf = NULL;
     if (payload_buf == NULL) {
-        buf = malloc(header.msg_len);
+        buf = unc_malloc(header.msg_len);
     } else {
         if (header.msg_len > payload_buf->len) return "msg len bigger than given buffer";
         buf = payload_buf->ptr;
@@ -788,7 +810,7 @@ Hashes hashes_init(u32 cap)
     unc_assert(cap > 0);
     return (Hashes){
         .cap = cap,
-        .ptr = malloc(sizeof(u64) * cap),
+        .ptr = unc_malloc(sizeof(u64) * cap),
         .len = 0,
     };
 }
@@ -798,7 +820,7 @@ void hashes_append(Hashes* self, u64 v)
 {
     if (self->len >= self->cap) {
         self->cap *= 2;
-        self->ptr = realloc(self->ptr, sizeof(u64) * self->cap);
+        self->ptr = unc_realloc(self->ptr, sizeof(u64) * self->cap);
     }
     self->ptr[self->len] = v;
     self->len += 1;
@@ -807,7 +829,7 @@ void hashes_append(Hashes* self, u64 v)
 static
 Error hash_file(const char* filepath, u8* chunk, u32 chunk_len, Hashes* hashes)
 {
-    int fd = open(filepath, O_RDONLY, 0);
+    int fd = open(filepath, O_RDONLY | O_NOFOLLOW);
     if (fd == -1) return error_from_errno(errno);
 
     for (;;) {
@@ -875,6 +897,8 @@ Error chunk_write(int fd, const u8* chunk, u32 chunk_len)
 
     while (n < chunk_len) {
         ssize_t nw = write(fd, chunk + n, chunk_len - n);
+        if (nw == 0) return "write returned 0";
+
         if (nw > 0) {
             n += (size_t)nw;
             continue;
@@ -1017,7 +1041,7 @@ int cmd_recv(char** args, int args_len)
         return 1;
     }
 
-    printf("listening on %s:%d\n", address, port);
+    fprintf(stderr, "listening on %s:%d\n", address, port);
 
     TcpConnection conn = {.fd = -1};
     int rc = tcp_accept(listener, &conn);
@@ -1095,7 +1119,7 @@ int cmd_recv(char** args, int args_len)
         fprintf(stderr, "msg_file.name = %s\n", msg_file.name);
         fprintf(stderr, "msg_file.hashes_len = %" PRIu32 "\n", msg_file.hashes_len);
 
-        u8* chunk = malloc(msg_file.chunk_len);
+        u8* chunk = unc_malloc(msg_file.chunk_len);
 
         char path_full[UNC_PATH_MAX];
         {
@@ -1180,10 +1204,14 @@ int cmd_recv(char** args, int args_len)
             }
             if (!result.resume) {
                 // part exists and matches -> rename to full
-                if (rename(path_part, path_full) == -1) {
-                    fprintf(stderr, "error: rename: %s\n", strerror(errno));
+                int fd = open(path_part, O_WRONLY | O_NOFOLLOW);
+                if (fd == -1) {
+                    fprintf(stderr, "error: open(part): %s\n", strerror(errno));
                     goto fail;
                 }
+                err = file_sync(files_dir, fd, msg_file.size, path_part, path_full);
+                close(fd);
+                if (err != NULL) goto fail;
             }
         }
 
@@ -1204,7 +1232,7 @@ int cmd_recv(char** args, int args_len)
 
             // 4. recv chunks -> write to part -> rename(part, target) -> send DONE
 
-            fd_part = open(path_part, O_WRONLY | O_CREAT, S_IRUSR | S_IWUSR);
+            fd_part = open(path_part, O_WRONLY | O_CREAT | O_NOFOLLOW, S_IRUSR | S_IWUSR);
             if (fd_part == -1) {
                 fprintf(stderr, "error: open: %s\n", strerror(errno));
                 goto fail;
@@ -1215,7 +1243,7 @@ int cmd_recv(char** args, int args_len)
             }
 
             const u32 msg_chunk_buf_len = msg_chunk_len(msg_file.chunk_len);
-            u8* msg_chunk_buf_ptr = malloc(msg_chunk_buf_len);
+            u8* msg_chunk_buf_ptr = unc_malloc(msg_chunk_buf_len);
             Buffer msg_chunk_buf = {.len = msg_chunk_buf_len, .ptr = msg_chunk_buf_ptr };
 
             err = NULL;
@@ -1293,7 +1321,7 @@ fail:
 static
 Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const char* filepath, Buffer header_buf, u32 chunk_len)
 {
-    Buffer msg_buf = { .len = header.msg_len, .ptr = malloc(header.msg_len) };
+    Buffer msg_buf = { .len = header.msg_len, .ptr = unc_malloc(header.msg_len) };
     Error err = tcp_recv_all(conn.fd, msg_buf.ptr, msg_buf.len);
     if (err != NULL) {
         fprintf(stderr, "error: tcp_recv_all(resume): %s\n", err);
@@ -1332,7 +1360,7 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
 
     const u32 msg_len = msg_chunk_len(chunk_len);
     const u32 buf_len = MSG_HEADER_LEN + msg_len;
-    u8* buf_ptr = malloc(buf_len);
+    u8* buf_ptr = unc_malloc(buf_len);
     u8* chunk = buf_ptr + MSG_HEADER_LEN + sizeof(u32); // write chunk in place
 
     err = NULL;
@@ -1412,7 +1440,7 @@ int cmd_send(char** args, int args_len)
     Hashes hashes = hashes_init(10);
     {
         const i64 t0 = time_now();
-        u8* chunk = malloc(chunk_len);
+        u8* chunk = unc_malloc(chunk_len);
         Error err = hash_file(filepath, chunk, chunk_len, &hashes);
         if (err != NULL) {
             fprintf(stderr, "error: hash_file: %s\n", err);
@@ -1457,6 +1485,7 @@ int cmd_send(char** args, int args_len)
         }
 
         char* name = strdup(filepath_base(filepath));
+        unc_assert(name != NULL);
         const u32 name_len = strlen(name) + 1;
 
         Error err = filename_validate(name, name_len);
