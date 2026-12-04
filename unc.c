@@ -743,6 +743,9 @@ Error send_msg_file(TcpConnection conn, MsgFile msg)
     return tcp_send_all(conn.fd, buf_ptr, buf_len);
 }
 
+
+// helper to receive messages on the receiver end
+// for sender, keep using step-by-step flow: recv(h) -> deser(h) -> recv(p) -> deser(p)
 static
 Error recv_msg(TcpConnection conn, MsgType want, u32 msg_len_max, const Buffer* payload_buf, Buffer* payload)
 {
@@ -754,7 +757,7 @@ Error recv_msg(TcpConnection conn, MsgType want, u32 msg_len_max, const Buffer* 
     err = msg_header_deserialize(&header, (Buffer){ .ptr = header_buf, .len = sizeof(header_buf) });
     if (err) return err;
 
-    if (want != MSG_TYPE_UNKNOWN && header.msg != want) return "unexpected message";
+    if (header.msg != want) return "unexpected message";
     if (header.msg_len > msg_len_max) return "message too big";
 
     u8* buf = NULL;
@@ -1231,7 +1234,7 @@ int cmd_recv(char** args, int args_len)
                     break;
                 }
 
-                //
+                // check chunk len against expected size
                 {
                     const u32 want = (i + 1 < expected_num_chunks) ? msg_file.chunk_len : (u32)(msg_file.size - i * (u64)msg_file.chunk_len);
                     if (msg_chunk.len != want) {
