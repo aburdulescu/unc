@@ -840,51 +840,12 @@ void hashes_append(Hashes* self, u64 v)
 }
 
 static
-Error hash_file(const char* filepath, u8* chunk, u32 chunk_len, Hashes* hashes)
-{
-    int fd = open(filepath, O_RDONLY | O_NOFOLLOW);
-    if (fd == -1) return error_from_errno(errno);
-
-    for (;;) {
-        size_t n = 0;
-
-        while (n < chunk_len) {
-            ssize_t nr = read(fd, chunk + n, chunk_len - n);
-            if (nr > 0) {
-                n += (size_t)nr;
-                continue;
-            }
-
-            // try again if interrupted
-            if (nr == -1 && errno == EINTR) continue;
-
-            if (nr == -1) {
-                close(fd);
-                return error_from_errno(errno);
-            }
-
-            break; // EOF
-        }
-
-        // empty file
-        if (n == 0) break;
-
-        XXH64_hash_t h = XXH3_64bits(chunk, n);
-        hashes_append(hashes, h);
-    }
-
-    close(fd);
-
-    return NULL;
-}
-
-static
-Error chunk_read(int fd, u8* chunk, u32 chunk_len, u32* actual_size)
+Error file_read(int fd, u8* buf, u32 buf_len, u32* actual_len)
 {
     size_t n = 0;
 
-    while (n < chunk_len) {
-        ssize_t nr = read(fd, chunk + n, chunk_len - n);
+    while (n < buf_len) {
+        ssize_t nr = read(fd, buf + n, buf_len - n);
         if (nr > 0) {
             n += (size_t)nr;
             continue;
@@ -898,18 +859,18 @@ Error chunk_read(int fd, u8* chunk, u32 chunk_len, u32* actual_size)
         break; // EOF
     }
 
-    *actual_size = n;
+    *actual_len = n;
 
     return NULL;
 }
 
 static
-Error chunk_write(int fd, const u8* chunk, u32 chunk_len)
+Error file_write(int fd, const u8* buf, u32 buf_len)
 {
     size_t n = 0;
 
-    while (n < chunk_len) {
-        ssize_t nw = write(fd, chunk + n, chunk_len - n);
+    while (n < buf_len) {
+        ssize_t nw = write(fd, buf + n, buf_len - n);
 
         if (nw == 0) return "write returned 0";
 
@@ -923,6 +884,29 @@ Error chunk_write(int fd, const u8* chunk, u32 chunk_len)
 
         if (nw == -1) return error_from_errno(errno);
     }
+
+    return NULL;
+}
+
+static
+Error file_hash(const char* filepath, u8* chunk, u32 chunk_len, Hashes* hashes)
+{
+    int fd = open(filepath, O_RDONLY | O_NOFOLLOW);
+    if (fd == -1) return error_from_errno(errno);
+
+    for (;;) {
+        u32 actual_len = 0;
+        Error err = file_read(fd, chunk, chunk_len, &actual_len);
+        if (err != NULL) return err;
+
+        // empty file
+        if (actual_len == 0) break;
+
+        XXH64_hash_t h = XXH3_64bits(chunk, actual_len);
+        hashes_append(hashes, h);
+    }
+
+    close(fd);
 
     return NULL;
 }
@@ -964,7 +948,7 @@ Error hash_and_compare(const char* path, u8* chunk, MsgFile msg_file, HashResult
     result->index = 0;
 
     Hashes hashes = hashes_init(10);
-    Error err = hash_file(path, chunk, msg_file.chunk_len, &hashes);
+    Error err = file_hash(path, chunk, msg_file.chunk_len, &hashes);
     if (err != NULL) {
         fprintf(stderr, "error: hash_file: %s\n", err);
         return err;
@@ -1201,11 +1185,35 @@ int cmd_recv(char** args, int args_len)
                     goto fail;
                 }
                 if (result.resume) {
-                    // rename to part
-                    if (rename(path_full, path_part) == -1) {
-                        fprintf(stderr, "error: rename: %s\n", strerror(errno));
+                    // copy to part
+                    int fd_src = open(path_full, O_RDONLY);
+                    if (fd_src == -1) {
+                        fprintf(stderr, "error: open: %s\n", error_from_errno(errno));
                         goto fail;
                     }
+                    int fd_dst = open(path_part, O_WRONLY | O_CREAT, S_IRUSR | S_IWUSR);
+                    if (fd_dst == -1) {
+                        fprintf(stderr, "error: open: %s\n", error_from_errno(errno));
+                        close(fd_src);
+                        goto fail;
+                    }
+                    err = NULL;
+                    for (u64 i = 0; i < result.index; i += 1) {
+                        u32 n = 0;
+                        err = file_read(fd_src, chunk, msg_file.chunk_len, &n);
+                        if (err != NULL) {
+                            fprintf(stderr, "error: file_read: %s\n", err);
+                            break;
+                        }
+                        err = file_write(fd_dst, chunk, n);
+                        if (err != NULL) {
+                            fprintf(stderr, "error: file_write: %s\n", err);
+                            break;
+                        }
+                    }
+                    close(fd_src);
+                    close(fd_dst);
+                    if (err != NULL) goto fail;
                 }
             }
         } else {
@@ -1292,7 +1300,7 @@ int cmd_recv(char** args, int args_len)
                     break;
                 }
 
-                err = chunk_write(fd_part, msg_chunk.ptr, msg_chunk.len);
+                err = file_write(fd_part, msg_chunk.ptr, msg_chunk.len);
                 if (err != NULL) {
                     fprintf(stderr, "error: chunk_write: %s\n", err);
                     break;
@@ -1379,7 +1387,7 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
     err = NULL;
     for (u64 i = msg.index; i < hashes.len; i += 1) {
         u32 actual_len = 0;
-        err = chunk_read(fd, chunk, chunk_len, &actual_len);
+        err = file_read(fd, chunk, chunk_len, &actual_len);
         if (err != NULL) {
             fprintf(stderr, "error: failed to read chunk#%" PRIu64 ": %s\n", i, err);
             break;
@@ -1454,7 +1462,7 @@ int cmd_send(char** args, int args_len)
     {
         const i64 t0 = time_now();
         u8* chunk = unc_malloc(chunk_len);
-        Error err = hash_file(filepath, chunk, chunk_len, &hashes);
+        Error err = file_hash(filepath, chunk, chunk_len, &hashes);
         if (err != NULL) {
             fprintf(stderr, "error: hash_file: %s\n", err);
             return 1;
