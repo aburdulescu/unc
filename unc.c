@@ -898,7 +898,7 @@ Error file_hash(const char* filepath, u8* chunk, u32 chunk_len, Hashes* hashes)
 
     for (;;) {
         u32 actual_len = 0;
-        Error err = file_read(fd, chunk, chunk_len, &actual_len);
+        err = file_read(fd, chunk, chunk_len, &actual_len);
         if (err != NULL) break;
 
         // empty file
