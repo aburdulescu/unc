@@ -167,11 +167,13 @@ class Receiver:
         self.kill()
 
 
-def send(path, timeout=30.0):
-    """unc send PATH; returns (exit code or 'timeout', stderr, seconds)"""
+def send(path, timeout=30.0, address='127.0.0.1', port=PORT, argv=None):
+    """unc send ADDRESS PORT PATH; returns (exit code or 'timeout', stderr, seconds).
+    argv replaces the arguments after 'send' entirely (for usage tests)."""
     t0 = time.time()
+    args = [UNC, 'send'] + (argv if argv is not None else [address, str(port), path])
     try:
-        r = subprocess.run([UNC, 'send', path], stdin=subprocess.DEVNULL, capture_output=True,
+        r = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
                            text=True, errors='replace', timeout=timeout, env=ENV)
         rc, err = r.returncode, r.stderr
     except subprocess.TimeoutExpired as e:
@@ -661,6 +663,40 @@ def send_directory_or_missing(t):
         rc, _, _ = send(p, timeout=5)
         if rc == 0 or rc == 'timeout':
             raise Fail('send %s: rc=%s' % (os.path.basename(p), rc))
+
+
+@test('sender')
+def send_to_hostname(t):
+    data = rand(100000)
+    p = t.write_src('h.bin', data)
+    with Receiver(t, t.dst) as r:
+        rc, err, _ = send(p, address='localhost')
+        r.finish()
+    if rc != 0:
+        raise Fail('send to "localhost" failed: %s' % err.strip()[-200:])
+    t.expect_file('h.bin', data)
+
+
+@test('sender')
+def send_usage_errors(t):
+    p = t.write_src('u.bin', rand(10))
+    for argv in ([], [p], ['127.0.0.1', p]):
+        rc, err, _ = send(None, timeout=5, argv=argv)
+        if rc == 0 or rc == 'timeout':
+            raise Fail('unc send %r: rc=%s' % (argv, rc))
+        if 'usage' not in err:
+            raise Fail('unc send %r printed no usage line: %r' % (argv, err.strip()[-200:]))
+
+
+@test('sender', 'port-arg')
+def send_rejects_bad_port(t):
+    p = t.write_src('b.bin', rand(10))
+    for port in ('0', '-1', '65536', '99999', 'abc', '10224x', ''):
+        rc, err, dt = send(None, timeout=5, argv=['127.0.0.1', port, p])
+        if rc == 0 or rc == 'timeout':
+            raise Fail('port %r: rc=%s' % (port, rc))
+        if 'port' not in err.lower():
+            raise Fail('port %r was not reported as a bad port: %r' % (port, err.strip().splitlines()[-1] if err.strip() else ''))
 
 
 @test('sender', 'hash-before-dial')

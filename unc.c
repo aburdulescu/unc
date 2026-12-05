@@ -1008,11 +1008,11 @@ Error file_sync(const char* base_dir, int fd, u64 size, const char* src, const c
 static
 int cmd_recv(char** args, int args_len)
 {
-    if (args_len < 2) {
+    if (args_len < 1) {
         fprintf(stderr, "usage: unc recv DIRPATH\n");
         return 1;
     }
-    const char* files_dir = args[1];
+    const char* files_dir = args[0];
 
     if (strlen(files_dir) >= UNC_PATH_MAX - 256) {   // leave room for name + ".part"
         fprintf(stderr, "error: DIRPATH too long\n");
@@ -1443,22 +1443,35 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
     return NULL;
 }
 
+static int parse_port(const char* s)
+{
+    char* end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v < 1 || v > 65535) return -1;
+    return (int)v;
+}
+
 static
 int cmd_send(char** args, int args_len)
 {
-    // TODO: take from args
-    const char* receiver_address = "127.0.0.1";
-    const int receiver_port = 10224;
+    if (args_len < 3) {
+        fprintf(stderr, "usage: unc send ADDRESS PORT FILEPATH\n");
+        return 1;
+    }
+    const char* receiver_address = args[0];
+    const int receiver_port = parse_port(args[1]);
+    if (receiver_port == -1) {
+        fprintf(stderr, "error: invalid port\n");
+        return 1;
+    }
+    const char* filepath = args[2];
+
+    // TODO: if path is dir, list and transfer all, maybe enable only when a flag is given (like -dir)
     const u32 num_files = 1;
 
     // sensible defaults
     const u32 chunk_len = 512 * 1024;
-
-    if (args_len < 2) {
-        fprintf(stderr, "usage: unc send FILEPATH\n");
-        return 1;
-    }
-    const char* filepath = args[1];
 
     Hashes hashes = hashes_init(10);
     {
@@ -1620,8 +1633,8 @@ int main(int argc, char** argv)
     }
 
     const char* cmd = args[0];
-    if (strcmp(cmd, "recv") == 0) return cmd_recv(args, args_len);
-    else if (strcmp(cmd, "send") == 0) return cmd_send(args, args_len);
+    if (strcmp(cmd, "recv") == 0) return cmd_recv(args + 1, args_len - 1);
+    else if (strcmp(cmd, "send") == 0) return cmd_send(args + 1, args_len - 1);
     else {
         fprintf(stderr, "error: unknown subcommand '%s'\n", cmd);
         return 1;
