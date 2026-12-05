@@ -894,10 +894,12 @@ Error file_hash(const char* filepath, u8* chunk, u32 chunk_len, Hashes* hashes)
     int fd = open(filepath, O_RDONLY | O_NOFOLLOW);
     if (fd == -1) return error_from_errno(errno);
 
+    Error err = NULL;
+
     for (;;) {
         u32 actual_len = 0;
         Error err = file_read(fd, chunk, chunk_len, &actual_len);
-        if (err != NULL) return err;
+        if (err != NULL) break;
 
         // empty file
         if (actual_len == 0) break;
@@ -908,7 +910,7 @@ Error file_hash(const char* filepath, u8* chunk, u32 chunk_len, Hashes* hashes)
 
     close(fd);
 
-    return NULL;
+    return err;
 }
 
 static

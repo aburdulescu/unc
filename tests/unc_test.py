@@ -417,6 +417,41 @@ def leftover_part_with_junk(t):
     t.expect_index(err_s, 2)
 
 
+@test('resume', 'clobber-old')
+def failed_update_keeps_old_file(t):
+    old = rand(5 * CHUNK)
+    t.transfer('a.bin', old)
+    new = bytearray(old)
+    new[2 * CHUNK + 1] ^= 1                        # chunks 0-1 match, 2-4 differ
+    new = bytes(new)
+    cs = chunks_of(new)
+    with Receiver(t, t.dst) as r:
+        c = Client()
+        c.send(m_handshake(), m_file(len(new), CHUNK, b'a.bin', [xxh3(x) for x in cs]))
+        c.reply()
+        c.send(m_chunk(cs[2]))                     # one new chunk, then vanish
+        time.sleep(0.3)
+        c.close()
+        r.finish()
+    with open(os.path.join(t.dst, 'a.bin'), 'rb') as f:
+        if f.read() != old:
+            raise Fail('the old a.bin was lost or changed by a failed update')
+    t.transfer('a.bin', new)                       # and the update still completes later
+
+
+@test('hostile', 'symlink-part')
+def dangling_symlink_part_with_old_file(t):
+    t.transfer('a.bin', rand(3 * CHUNK))
+    target = t.path('created-by-attacker')
+    os.symlink(target, os.path.join(t.dst, 'a.bin.part'))
+    p = t.write_src('a.bin', rand(3 * CHUNK))
+    with Receiver(t, t.dst) as r:
+        send(p)
+        r.finish()
+    if os.path.exists(target):
+        raise Fail('the receiver followed a dangling a.bin.part symlink and created %s' % os.path.basename(target))
+
+
 @test('resume')
 def sender_disconnects_then_resumes(t):
     a = rand(5 * CHUNK)
