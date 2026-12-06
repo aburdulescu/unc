@@ -544,7 +544,7 @@ typedef enum MsgKind {
     MSG_KIND_RESUME,
     MSG_KIND_CHUNK,
     MSG_KIND_DONE,
-} MsgType;
+} MsgKind;
 
 typedef struct MsgHeader {
     u8 msg_kind;
@@ -694,7 +694,7 @@ Error msg_chunk_deserialize(MsgChunk* self, Buffer b)
 }
 
 static
-Error send_msg(TcpConnection conn, MsgType msg)
+Error send_msg(TcpConnection conn, MsgKind msg)
 {
     u8 buf_ptr[MSG_HEADER_LEN];
     const u32 buf_len = sizeof(buf_ptr);
@@ -782,7 +782,7 @@ Error send_msg_file(TcpConnection conn, MsgFile msg)
 // helper to receive messages on the receiver end
 // for sender, keep using step-by-step flow: recv(h) -> deser(h) -> recv(p) -> deser(p)
 static
-Error recv_msg(TcpConnection conn, MsgType want, u32 msg_len_max, const Buffer* payload_buf, Buffer* payload)
+Error recv_msg(TcpConnection conn, MsgKind want, u32 msg_len_max, const Buffer* payload_buf, Buffer* payload)
 {
     u8 header_buf[MSG_HEADER_LEN];
     Error err = tcp_recv_all(conn.fd, header_buf, sizeof(header_buf));
