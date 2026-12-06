@@ -547,7 +547,7 @@ typedef enum MsgKind {
 } MsgType;
 
 typedef struct MsgHeader {
-    u8 msg;
+    u8 msg_kind;
     u32 msg_len;
 } MsgHeader;
 
@@ -585,14 +585,14 @@ enum {
 static
 void msg_header_serialize(MsgHeader self, Buffer* b)
 {
-    buffer_u8_put(b, self.msg);
+    buffer_u8_put(b, self.msg_kind);
     buffer_u32_put(b, self.msg_len);
 }
 
 static
 Error msg_header_deserialize(MsgHeader* self, Buffer b)
 {
-    self->msg = buffer_u8_get(&b);
+    self->msg_kind = buffer_u8_get(&b);
     self->msg_len = buffer_u32_get(&b);
     return buffer_done(b);
 }
@@ -700,7 +700,7 @@ Error send_msg(TcpConnection conn, MsgType msg)
     const u32 buf_len = sizeof(buf_ptr);
     {
         Buffer buf = { .len = buf_len, .ptr = buf_ptr };
-        const MsgHeader header = { .msg = msg, .msg_len = 0 };
+        const MsgHeader header = { .msg_kind = msg, .msg_len = 0 };
         msg_header_serialize(header, &buf);
         if (buf.err != NULL) return buf.err;
     }
@@ -715,7 +715,7 @@ Error send_msg_handshake(TcpConnection conn, MsgHandshake msg)
     const u32 buf_len = sizeof(buf_ptr);
     {
         Buffer buf = { .len = buf_len, .ptr = buf_ptr };
-        const MsgHeader header = { .msg = MSG_KIND_HANDSHAKE, .msg_len = msg_len };
+        const MsgHeader header = { .msg_kind = MSG_KIND_HANDSHAKE, .msg_len = msg_len };
         msg_header_serialize(header, &buf);
         msg_handshake_serialize(msg, &buf);
         if (buf.err != NULL) return buf.err;
@@ -731,7 +731,7 @@ Error send_msg_resume(TcpConnection conn, MsgResume msg)
     const u32 buf_len = sizeof(buf_ptr);
     {
         Buffer buf = { .len = buf_len, .ptr = buf_ptr };
-        const MsgHeader header = { .msg = MSG_KIND_RESUME, .msg_len = msg_len };
+        const MsgHeader header = { .msg_kind = MSG_KIND_RESUME, .msg_len = msg_len };
         msg_header_serialize(header, &buf);
         msg_resume_serialize(msg, &buf);
         if (buf.err != NULL) return buf.err;
@@ -754,7 +754,7 @@ Error send_msg_chunk(TcpConnection conn, MsgChunk msg, u8* buf_ptr, u32 buf_len)
     {
         const u32 msg_len = buf_len - MSG_HEADER_LEN;
         Buffer buf = { .len = buf_len, .ptr = buf_ptr };
-        const MsgHeader header = { .msg = MSG_KIND_CHUNK, .msg_len = msg_len };
+        const MsgHeader header = { .msg_kind = MSG_KIND_CHUNK, .msg_len = msg_len };
         msg_header_serialize(header, &buf);
         msg_chunk_serialize(msg, &buf);
         if (buf.err != NULL) return buf.err;
@@ -770,7 +770,7 @@ Error send_msg_file(TcpConnection conn, MsgFile msg)
     u8* buf_ptr = unc_malloc(buf_len);
     {
         Buffer buf = { .len = buf_len, .ptr = buf_ptr };
-        const MsgHeader header = { .msg = MSG_KIND_FILE, .msg_len = msg_len };
+        const MsgHeader header = { .msg_kind = MSG_KIND_FILE, .msg_len = msg_len };
         msg_header_serialize(header, &buf);
         msg_file_serialize(msg, &buf);
         if (buf.err != NULL) return buf.err;
@@ -792,7 +792,7 @@ Error recv_msg(TcpConnection conn, MsgType want, u32 msg_len_max, const Buffer* 
     err = msg_header_deserialize(&header, (Buffer){ .ptr = header_buf, .len = sizeof(header_buf) });
     if (err) return err;
 
-    if (header.msg != want) return "unexpected message";
+    if (header.msg_kind != want) return "unexpected message";
     if (header.msg_len > msg_len_max) return "message too big";
 
     u8* buf = NULL;
@@ -1434,8 +1434,8 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
             return err;
         }
 
-        if (header.msg != MSG_KIND_DONE) {
-            fprintf(stderr, "error: unexpected msg: %d\n", header.msg);
+        if (header.msg_kind != MSG_KIND_DONE) {
+            fprintf(stderr, "error: unexpected msg: %d\n", header.msg_kind);
             return "unexpected msg";
         }
     }
@@ -1569,7 +1569,7 @@ int cmd_send(char** args, int args_len)
         }
 
         err = NULL;
-        switch (header.msg) {
+        switch (header.msg_kind) {
 
         case MSG_KIND_DONE: {
             fprintf(stderr, "done\n");
@@ -1582,7 +1582,7 @@ int cmd_send(char** args, int args_len)
 
         default: {
             err = "unexpected msg";
-            fprintf(stderr, "error: unexpected msg: %" PRIu8 "\n", header.msg);
+            fprintf(stderr, "error: unexpected msg: %" PRIu8 "\n", header.msg_kind);
         } break;
 
         }
