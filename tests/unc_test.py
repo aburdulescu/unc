@@ -597,6 +597,23 @@ def fifo_part_file(t):
         raise Fail('receiver exited 0 although x.bin.part is not a regular file')
 
 
+@test('hostile', 'symlink-part')
+def symlinked_full_file(t):
+    victim = t.path('victim.bin')
+    with open(victim, 'wb') as f:
+        f.write(b'ORIGINAL\n')
+    os.symlink(victim, os.path.join(t.dst, 'x.bin'))
+    p = t.write_src('x.bin', rand(100000))
+    with Receiver(t, t.dst) as r:
+        send(p, timeout=10)
+        rc_r, _ = r.finish(timeout=5)
+    with open(victim, 'rb') as f:
+        if f.read() != b'ORIGINAL\n':
+            raise Fail('the receiver wrote through a symlink called x.bin into victim.bin')
+    if rc_r == 0:
+        raise Fail('receiver exited 0 although x.bin is a symlink')
+
+
 @test('hostile')
 def name_of_250_characters(t):
     t.transfer('n' * 246 + '.bin', rand(1000))

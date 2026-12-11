@@ -889,11 +889,8 @@ Error file_write(int fd, const u8* buf, u32 buf_len)
 }
 
 static
-Error file_hash(const char* filepath, u8* chunk, u32 chunk_len, Hashes* hashes)
+Error file_hash(int fd, u8* chunk, u32 chunk_len, Hashes* hashes)
 {
-    int fd = open(filepath, O_RDONLY | O_NOFOLLOW);
-    if (fd == -1) return error_from_errno(errno);
-
     Error err = NULL;
 
     for (;;) {
@@ -907,8 +904,6 @@ Error file_hash(const char* filepath, u8* chunk, u32 chunk_len, Hashes* hashes)
         XXH64_hash_t h = XXH3_64bits(chunk, actual_len);
         hashes_append(hashes, h);
     }
-
-    close(fd);
 
     return err;
 }
@@ -944,15 +939,19 @@ typedef struct HashResult {
 } HashResult;
 
 static
-Error hash_and_compare(const char* path, u8* chunk, MsgFile msg_file, HashResult* result)
+Error hash_and_compare(int dir_fd, const char* filename, u8* chunk, MsgFile msg_file, HashResult* result)
 {
     result->resume = 0;
     result->index = 0;
 
+    int fd = openat(dir_fd, filename, O_RDONLY | O_NOFOLLOW);
+    if (fd == -1) return error_from_errno(errno);
+
     Hashes hashes = hashes_init(10);
-    Error err = file_hash(path, chunk, msg_file.chunk_len, &hashes);
+    Error err = file_hash(fd, chunk, msg_file.chunk_len, &hashes);
     if (err != NULL) {
         fprintf(stderr, "error: hash_file: %s\n", err);
+        close(fd);
         return err;
     }
 
@@ -973,35 +972,30 @@ Error hash_and_compare(const char* path, u8* chunk, MsgFile msg_file, HashResult
         }
     }
 
+    close(fd);
+
     return NULL;
 }
 
 static
-Error file_sync(const char* base_dir, int fd, u64 size, const char* src, const char* dst)
+Error file_sync(int base_dir_fd, int file_fd, u64 size, const char* src_name, const char* dst_name)
 {
-    if (ftruncate(fd, size) == -1) {
+    if (ftruncate(file_fd, size) == -1) {
         fprintf(stderr, "error: ftruncate: %s\n", strerror(errno));
         return error_from_errno(errno);
     }
-    if (fsync(fd) == -1) {
+    if (fsync(file_fd) == -1) {
         fprintf(stderr, "error: fsync: %s\n", strerror(errno));
         return error_from_errno(errno);
     }
-    if (rename(src, dst) == -1) {
-        fprintf(stderr, "error: rename: %s\n", strerror(errno));
+    if (renameat(base_dir_fd, src_name, base_dir_fd, dst_name) == -1) {
+        fprintf(stderr, "error: renameat: %s\n", strerror(errno));
         return error_from_errno(errno);
     }
-    int dir_fd = open(base_dir, O_RDONLY | O_DIRECTORY);
-    if (dir_fd == -1) {
-        fprintf(stderr, "error: open(dir): %s\n", strerror(errno));
-        return error_from_errno(errno);
-    }
-    if (fsync(dir_fd) == -1) {
+    if (fsync(base_dir_fd) == -1) {
         fprintf(stderr, "error: fsync(dir): %s\n", strerror(errno));
-        close(dir_fd);
         return error_from_errno(errno);
     }
-    close(dir_fd);
     return NULL;
 }
 
@@ -1053,6 +1047,15 @@ int cmd_recv(char** args, int args_len)
     close(listener.fd);
 
     int fd_part = -1;
+    int fd_dir = -1;
+
+    fd_dir = open(files_dir, O_RDONLY | O_DIRECTORY);
+    if (fd_dir == -1) {
+        fprintf(stderr, "error: open(dir): %s\n", strerror(errno));
+        close(listener.fd);
+        return 1;
+    }
+
 
     err = tcp_set_nonblocking(conn.fd);
     if (err != NULL) {
@@ -1120,20 +1123,12 @@ int cmd_recv(char** args, int args_len)
 
         u8* chunk = unc_malloc(msg_file.chunk_len);
 
-        char path_full[UNC_PATH_MAX];
+        const char* filename_full = msg_file.name;
+        char filename_part[UNC_PATH_MAX];
         {
-            int n = snprintf(path_full, sizeof(path_full), "%s/%s", files_dir, msg_file.name);
-            if (n < 0 || (size_t)n >= sizeof(path_full)) {
-                fprintf(stderr, "error: path_full too long\n");
-                goto fail;
-            }
-        }
-
-        char path_part[UNC_PATH_MAX];
-        {
-            int n = snprintf(path_part, sizeof(path_part), "%s/%s.part", files_dir, msg_file.name);
-            if (n < 0 || (size_t)n >= sizeof(path_part)) {
-                fprintf(stderr, "error: path_part too long\n");
+            int n = snprintf(filename_part, sizeof(filename_part), "%s.part", filename_full);
+            if (n < 0 || (size_t)n >= sizeof(filename_part)) {
+                fprintf(stderr, "error: filename_part too long\n");
                 goto fail;
             }
         }
@@ -1159,7 +1154,7 @@ int cmd_recv(char** args, int args_len)
 
         // 1. check for part
         struct stat st = {0};
-        if (lstat(path_part, &st) == -1) {
+        if (fstatat(fd_dir, filename_part, &st, AT_SYMLINK_NOFOLLOW) == -1) {
             if (errno != ENOENT) {
                 fprintf(stderr, "error: stat(part): %s\n", strerror(errno));
                 goto fail;
@@ -1168,7 +1163,7 @@ int cmd_recv(char** args, int args_len)
             // errno == ENOENT -> part does not exist
 
             // 2. check for full
-            if (lstat(path_full, &st) == -1) {
+            if (fstatat(fd_dir, msg_file.name, &st, AT_SYMLINK_NOFOLLOW) == -1) {
                 if (errno != ENOENT) {
                     fprintf(stderr, "error: stat(full): %s\n", strerror(errno));
                     goto fail;
@@ -1182,22 +1177,22 @@ int cmd_recv(char** args, int args_len)
             } else {
                 // full exists
                 if (!S_ISREG(st.st_mode)) {
-                    fprintf(stderr, "error: %s exists and is not a regular file", path_full);
+                    fprintf(stderr, "error: %s exists and is not a regular file\n", filename_full);
                     goto fail;
                 }
-                err = hash_and_compare(path_full, chunk, msg_file, &result);
+                err = hash_and_compare(fd_dir, filename_full, chunk, msg_file, &result);
                 if (err != NULL) {
                     fprintf(stderr, "error: hash_and_compare: %s\n", err);
                     goto fail;
                 }
                 if (result.resume) {
                     // copy to part
-                    int fd_src = open(path_full, O_RDONLY);
+                    int fd_src = openat(fd_dir, filename_full, O_RDONLY | O_NOFOLLOW);
                     if (fd_src == -1) {
                         fprintf(stderr, "error: open: %s\n", error_from_errno(errno));
                         goto fail;
                     }
-                    int fd_dst = open(path_part, O_WRONLY | O_CREAT, S_IRUSR | S_IWUSR);
+                    int fd_dst = openat(fd_dir, filename_part, O_WRONLY | O_CREAT | O_NOFOLLOW, S_IRUSR | S_IWUSR);
                     if (fd_dst == -1) {
                         fprintf(stderr, "error: open: %s\n", error_from_errno(errno));
                         close(fd_src);
@@ -1225,22 +1220,22 @@ int cmd_recv(char** args, int args_len)
         } else {
             // part exists
             if (!S_ISREG(st.st_mode)) {
-                fprintf(stderr, "error: %s exists and is not a regular file", path_part);
+                fprintf(stderr, "error: %s exists and is not a regular file\n", filename_part);
                 goto fail;
             }
-            err = hash_and_compare(path_part, chunk, msg_file, &result);
+            err = hash_and_compare(fd_dir, filename_part, chunk, msg_file, &result);
             if (err != NULL) {
                 fprintf(stderr, "error: hash_and_compare: %s\n", err);
                 goto fail;
             }
             if (!result.resume) {
                 // part exists and matches -> rename to full
-                int fd = open(path_part, O_WRONLY | O_NOFOLLOW);
+                int fd = openat(fd_dir, filename_part, O_WRONLY | O_NOFOLLOW);
                 if (fd == -1) {
                     fprintf(stderr, "error: open(part): %s\n", strerror(errno));
                     goto fail;
                 }
-                err = file_sync(files_dir, fd, msg_file.size, path_part, path_full);
+                err = file_sync(fd_dir, fd, msg_file.size, filename_part, filename_full);
                 close(fd);
                 if (err != NULL) goto fail;
             }
@@ -1263,7 +1258,7 @@ int cmd_recv(char** args, int args_len)
 
             // 4. recv chunks -> write to part -> rename(part, target) -> send DONE
 
-            fd_part = open(path_part, O_WRONLY | O_CREAT | O_NOFOLLOW, S_IRUSR | S_IWUSR);
+            fd_part = openat(fd_dir, filename_part, O_WRONLY | O_CREAT | O_NOFOLLOW, S_IRUSR | S_IWUSR);
             if (fd_part == -1) {
                 fprintf(stderr, "error: open: %s\n", strerror(errno));
                 goto fail;
@@ -1318,7 +1313,7 @@ int cmd_recv(char** args, int args_len)
             }
             if (err != NULL) goto fail;
 
-            err = file_sync(files_dir, fd_part, msg_file.size, path_part, path_full);
+            err = file_sync(fd_dir, fd_part, msg_file.size, filename_part, filename_full);
             if (err != NULL) {
                 fprintf(stderr, "error: file_sync: %s\n", err);
                 goto fail;
@@ -1337,6 +1332,7 @@ int cmd_recv(char** args, int args_len)
 
     // cleanup
     if (fd_part != -1) close(fd_part);
+    if (fd_dir != -1) close(fd_dir);
     if (conn.fd != -1) close(conn.fd);
 
     return 0;
@@ -1344,13 +1340,14 @@ int cmd_recv(char** args, int args_len)
     // fail
 fail:
     if (fd_part != -1) close(fd_part);
+    if (fd_dir != -1) close(fd_dir);
     if (conn.fd != -1) close(conn.fd);
 
     return 1;
 }
 
 static
-Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const char* filepath, Buffer header_buf, u32 chunk_len)
+Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, int file_fd, Buffer header_buf, u32 chunk_len)
 {
     Buffer msg_buf = { .len = header.msg_len, .ptr = unc_malloc(header.msg_len) };
     Error err = tcp_recv_all(conn.fd, msg_buf.ptr, msg_buf.len);
@@ -1373,16 +1370,9 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
         return "chunk index out of bounds";
     }
 
-    int fd = open(filepath, O_RDONLY, 0);
-    if (fd == -1) {
-        fprintf(stderr, "error: open: %s\n", strerror(errno));
-        return error_from_errno(errno);
-    }
-
-    if (lseek(fd, msg.index * chunk_len, SEEK_SET) == -1) {
+    if (lseek(file_fd, msg.index * chunk_len, SEEK_SET) == -1) {
         err = strerror(errno);
         fprintf(stderr, "error: lseek: %s\n", err);
-        close(fd);
         return err;
     }
 
@@ -1397,7 +1387,7 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
     err = NULL;
     for (u64 i = msg.index; i < hashes.len; i += 1) {
         u32 actual_len = 0;
-        err = file_read(fd, chunk, chunk_len, &actual_len);
+        err = file_read(file_fd, chunk, chunk_len, &actual_len);
         if (err != NULL) {
             fprintf(stderr, "error: failed to read chunk#%" PRIu64 ": %s\n", i, err);
             break;
@@ -1420,12 +1410,7 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, const
             break;
         }
     }
-    if (err != NULL) {
-        close(fd);
-        return err;
-    }
-
-    close(fd);
+    if (err != NULL) return err;
 
     // wait for done
     {
@@ -1481,26 +1466,53 @@ int cmd_send(char** args, int args_len)
     // sensible defaults
     const u32 chunk_len = 512 * 1024;
 
+    int file_fd = -1;
+    u64 file_size = 0;
+    TcpConnection conn = {.fd = -1};
     Hashes hashes = hashes_init(10);
+
+    // open the file
     {
-        const i64 t0 = time_now();
-        u8* chunk = unc_malloc(chunk_len);
-        Error err = file_hash(filepath, chunk, chunk_len, &hashes);
-        if (err != NULL) {
-            fprintf(stderr, "error: hash_file: %s\n", err);
-            return 1;
+        int fd = open(filepath, O_RDONLY | O_NONBLOCK);
+        if (fd == -1) {
+            fprintf(stderr, "error: open: %s\n", strerror(errno));
+            goto fail;
         }
-        fprintf(stderr, "perf: hash_file %.6f ms\n", time_delta(t0));
+        file_fd = fd;
+
+        struct stat st = {0};
+        if (fstat(fd, &st) == -1) {
+            fprintf(stderr, "error: fstat: %s\n", strerror(errno));
+            goto fail;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            fprintf(stderr, "error: %s is not a regular file\n", filepath);
+            goto fail;
+        }
+
+        file_size = st.st_size;
     }
 
-    TcpConnection conn = {.fd = -1};
+    // hash the file
+    {
+        const i64 t0 = time_now();
+
+        u8* chunk = unc_malloc(chunk_len);
+        Error err = file_hash(file_fd, chunk, chunk_len, &hashes);
+        if (err != NULL) {
+            fprintf(stderr, "error: hash_file: %s\n", err);
+            goto fail;
+        }
+
+        fprintf(stderr, "perf: hash_file %.6f ms\n", time_delta(t0));
+    }
 
     // connect to receiver
     {
         Error err = tcp_dial(&conn, receiver_address, receiver_port, UNC_TCP_CONNECT_TIMEOUT_MS);
         if (err != NULL) {
             fprintf(stderr, "error: tcp_dial: %s\n", err);
-            return 1;
+            goto fail;
         }
 
         err = tcp_set_nonblocking(conn.fd);
@@ -1522,12 +1534,6 @@ int cmd_send(char** args, int args_len)
 
     // send file request
     {
-        struct stat st = {0};
-        if (stat(filepath, &st) == -1) {
-            fprintf(stderr, "error: stat: %s\n", strerror(errno));
-            goto fail;
-        }
-
         char* name = unc_strdup(filepath_base(filepath));
         const u32 name_len = strlen(name);
 
@@ -1538,7 +1544,7 @@ int cmd_send(char** args, int args_len)
         }
 
         const MsgFile msg = {
-            .size = st.st_size,
+            .size = file_size,
             .chunk_len = chunk_len,
             .name_len = name_len,
             .name = name,
@@ -1585,7 +1591,7 @@ int cmd_send(char** args, int args_len)
         } break;
 
         case MSG_KIND_RESUME: {
-            err = cmd_send_resume(header, conn, hashes, filepath, header_buf, chunk_len);
+            err = cmd_send_resume(header, conn, hashes, file_fd, header_buf, chunk_len);
         } break;
 
         default: {
@@ -1598,12 +1604,14 @@ int cmd_send(char** args, int args_len)
     }
 
     // cleanup
+    if (file_fd != -1) close(file_fd);
     if (conn.fd != -1) close(conn.fd);
 
     return 0;
 
     // fail
 fail:
+    if (file_fd != -1) close(file_fd);
     if (conn.fd != -1) close(conn.fd);
 
     return 1;

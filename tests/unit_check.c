@@ -187,7 +187,7 @@ static long model_resume(long iters)
         for (u32 i = 0; i < nW; i++) wh[i] = XXH3_64bits(W + i * CL, (wl - i * CL < CL) ? wl - i * CL : CL);
         MsgFile mf = { .size = wl, .chunk_len = CL, .hashes_len = nW, .hashes = wh };
         HashResult r;
-        Error e = hash_and_compare(path, chunkbuf, mf, &r);
+        Error e = hash_and_compare(AT_FDCWD, path, chunkbuf, mf, &r);   /* path is absolute, so the dir fd is ignored */
         assert(e == NULL);
 
         u32 nE = (el + CL - 1) / CL, m = nE < nW ? nE : nW;
