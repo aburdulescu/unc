@@ -554,7 +554,7 @@ typedef struct MsgHeader {
 
 typedef struct MsgHandshake {
     u32 version;
-    u64 num_files;
+    u32 num_files;
 } MsgHandshake;
 
 typedef struct MsgFile {
@@ -1089,8 +1089,15 @@ int cmd_recv(char** args, int args_len)
             fprintf(stderr, "error: unexpected protocol version: want %" PRIu32 "\n", UNC_PROTOCOL_VERSION);
             goto fail;
         }
+
+        if (msg.num_files == 0) {
+            fprintf(stderr, "error: num_files cannot be zero\n");
+            goto fail;
+        }
+
+        // TODO: remove when multi-file support is added
         if (msg.num_files != 1) {
-            fprintf(stderr, "error: cannot handle more than one file, got num_files=%" PRIu64 "\n", msg.num_files);
+            fprintf(stderr, "error: cannot handle more than one file, got num_files=%" PRIu32 "\n", msg.num_files);
             goto fail;
         }
     }
