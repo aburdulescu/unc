@@ -840,12 +840,12 @@ void hashes_append(Hashes* self, u64 v)
 }
 
 static
-Error file_read(int fd, u8* buf, u32 buf_len, u32* actual_len)
+Error file_read(int fd, u64 offset, u8* buf, u32 buf_len, u32* actual_len)
 {
     size_t n = 0;
 
     while (n < buf_len) {
-        ssize_t nr = read(fd, buf + n, buf_len - n);
+        ssize_t nr = pread(fd, buf + n, buf_len - n, offset + n);
         if (nr > 0) {
             n += (size_t)nr;
             continue;
@@ -865,12 +865,12 @@ Error file_read(int fd, u8* buf, u32 buf_len, u32* actual_len)
 }
 
 static
-Error file_write(int fd, const u8* buf, u32 buf_len)
+Error file_write(int fd, u64 offset, const u8* buf, u32 buf_len)
 {
     size_t n = 0;
 
     while (n < buf_len) {
-        ssize_t nw = write(fd, buf + n, buf_len - n);
+        ssize_t nw = pwrite(fd, buf + n, buf_len - n, offset + n);
 
         if (nw == 0) return "write returned 0";
 
@@ -893,9 +893,12 @@ Error file_hash(int fd, u8* chunk, u32 chunk_len, Hashes* hashes)
 {
     Error err = NULL;
 
+    u64 i = 0;
     for (;;) {
+        const u64 offset = i * (u64)chunk_len;
         u32 actual_len = 0;
-        err = file_read(fd, chunk, chunk_len, &actual_len);
+
+        err = file_read(fd, offset, chunk, chunk_len, &actual_len);
         if (err != NULL) break;
 
         // empty file
@@ -903,6 +906,8 @@ Error file_hash(int fd, u8* chunk, u32 chunk_len, Hashes* hashes)
 
         XXH64_hash_t h = XXH3_64bits(chunk, actual_len);
         hashes_append(hashes, h);
+
+        i += 1;
     }
 
     return err;
@@ -1201,12 +1206,13 @@ int cmd_recv(char** args, int args_len)
                     err = NULL;
                     for (u64 i = 0; i < result.index; i += 1) {
                         u32 n = 0;
-                        err = file_read(fd_src, chunk, msg_file.chunk_len, &n);
+                        const u64 offset = i * (u64)msg_file.chunk_len;
+                        err = file_read(fd_src, offset, chunk, msg_file.chunk_len, &n);
                         if (err != NULL) {
                             fprintf(stderr, "error: file_read: %s\n", err);
                             break;
                         }
-                        err = file_write(fd_dst, chunk, n);
+                        err = file_write(fd_dst, offset, chunk, n);
                         if (err != NULL) {
                             fprintf(stderr, "error: file_write: %s\n", err);
                             break;
@@ -1263,10 +1269,6 @@ int cmd_recv(char** args, int args_len)
                 fprintf(stderr, "error: open: %s\n", strerror(errno));
                 goto fail;
             }
-            if (lseek(fd_part, result.index * msg_file.chunk_len, SEEK_SET) == -1) {
-                fprintf(stderr, "error: lseek: %s\n", strerror(errno));
-                goto fail;
-            }
 
             const u32 msg_chunk_buf_len = msg_chunk_len(msg_file.chunk_len);
             u8* msg_chunk_buf_ptr = unc_malloc(msg_chunk_buf_len);
@@ -1305,7 +1307,7 @@ int cmd_recv(char** args, int args_len)
                     break;
                 }
 
-                err = file_write(fd_part, msg_chunk.ptr, msg_chunk.len);
+                err = file_write(fd_part, i * (u64)msg_file.chunk_len, msg_chunk.ptr, msg_chunk.len);
                 if (err != NULL) {
                     fprintf(stderr, "error: chunk_write: %s\n", err);
                     break;
@@ -1370,12 +1372,6 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, int f
         return "chunk index out of bounds";
     }
 
-    if (lseek(file_fd, msg.index * chunk_len, SEEK_SET) == -1) {
-        err = strerror(errno);
-        fprintf(stderr, "error: lseek: %s\n", err);
-        return err;
-    }
-
     // here do some "hacks" to avoid alloc and copy of each chunk
     // basically write the chunk directly to the serialized buffer
 
@@ -1387,7 +1383,7 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, int f
     err = NULL;
     for (u64 i = msg.index; i < hashes.len; i += 1) {
         u32 actual_len = 0;
-        err = file_read(file_fd, chunk, chunk_len, &actual_len);
+        err = file_read(file_fd, i * (u64)chunk_len, chunk, chunk_len, &actual_len);
         if (err != NULL) {
             fprintf(stderr, "error: failed to read chunk#%" PRIu64 ": %s\n", i, err);
             break;
