@@ -200,7 +200,7 @@ def hdr(t, n):
 
 
 def m_handshake(version=1, num_files=1, pad=b''):
-    p = struct.pack('<IQ', version, num_files) + pad
+    p = struct.pack('<II', version, num_files) + pad
     return hdr(HANDSHAKE, len(p)) + p
 
 

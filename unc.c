@@ -579,7 +579,7 @@ typedef struct MsgChunk {
 
 enum {
     MSG_HEADER_LEN = sizeof(u8) + sizeof(u32),
-    MSG_HANDSHAKE_LEN = sizeof(u32) + sizeof(u64),
+    MSG_HANDSHAKE_LEN = sizeof(u32) + sizeof(u32),
     MSG_RESUME_LEN = sizeof(u64),
 };
 
@@ -602,14 +602,14 @@ static
 void msg_handshake_serialize(MsgHandshake self, Buffer* b)
 {
     buffer_u32_put(b, self.version);
-    buffer_u64_put(b, self.num_files);
+    buffer_u32_put(b, self.num_files);
 }
 
 static
 Error msg_handshake_deserialize(MsgHandshake* self, Buffer b)
 {
     self->version = buffer_u32_get(&b);
-    self->num_files = buffer_u64_get(&b);
+    self->num_files = buffer_u32_get(&b);
     return buffer_done(b);
 }
 
