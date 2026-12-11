@@ -1062,7 +1062,6 @@ int cmd_recv(char** args, int args_len)
         return 1;
     }
 
-
     err = tcp_set_nonblocking(conn.fd);
     if (err != NULL) {
         fprintf(stderr, "error: tcp_set_nonblocking: %s\n", err);
@@ -1088,6 +1087,10 @@ int cmd_recv(char** args, int args_len)
 
         if (msg.version != UNC_PROTOCOL_VERSION) {
             fprintf(stderr, "error: unexpected protocol version: want %" PRIu32 "\n", UNC_PROTOCOL_VERSION);
+            goto fail;
+        }
+        if (msg.num_files != 1) {
+            fprintf(stderr, "error: cannot handle more than one file, got num_files=%" PRIu64 "\n", msg.num_files);
             goto fail;
         }
     }
