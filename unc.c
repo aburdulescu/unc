@@ -1159,7 +1159,7 @@ int cmd_recv(char** args, int args_len)
 
         // 1. check for part
         struct stat st = {0};
-        if (stat(path_part, &st) == -1) {
+        if (lstat(path_part, &st) == -1) {
             if (errno != ENOENT) {
                 fprintf(stderr, "error: stat(part): %s\n", strerror(errno));
                 goto fail;
@@ -1168,7 +1168,7 @@ int cmd_recv(char** args, int args_len)
             // errno == ENOENT -> part does not exist
 
             // 2. check for full
-            if (stat(path_full, &st) == -1) {
+            if (lstat(path_full, &st) == -1) {
                 if (errno != ENOENT) {
                     fprintf(stderr, "error: stat(full): %s\n", strerror(errno));
                     goto fail;
@@ -1181,6 +1181,10 @@ int cmd_recv(char** args, int args_len)
                 result.index = 0;
             } else {
                 // full exists
+                if (!S_ISREG(st.st_mode)) {
+                    fprintf(stderr, "error: %s exists and is not a regular file", path_full);
+                    goto fail;
+                }
                 err = hash_and_compare(path_full, chunk, msg_file, &result);
                 if (err != NULL) {
                     fprintf(stderr, "error: hash_and_compare: %s\n", err);
@@ -1220,6 +1224,10 @@ int cmd_recv(char** args, int args_len)
             }
         } else {
             // part exists
+            if (!S_ISREG(st.st_mode)) {
+                fprintf(stderr, "error: %s exists and is not a regular file", path_part);
+                goto fail;
+            }
             err = hash_and_compare(path_part, chunk, msg_file, &result);
             if (err != NULL) {
                 fprintf(stderr, "error: hash_and_compare: %s\n", err);
