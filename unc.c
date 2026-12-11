@@ -71,6 +71,7 @@ void unc_assert_fail(const char *expr, const char *file, int line, const char *f
 enum {
     UNC_PATH_MAX = 4096,
     UNC_NAME_MAX = 255,
+    UNC_PART_SUFFIX_LEN = 5, // ".part"
 };
 
 static const u32 UNC_PROTOCOL_VERSION = 1;
@@ -924,7 +925,7 @@ static
 Error filename_validate(const char* name, u32 name_len)
 {
     if (name_len == 0) return "empty filename";
-    if (name_len > UNC_NAME_MAX) return "filename too long";
+    if (name_len > UNC_NAME_MAX - UNC_PART_SUFFIX_LEN) return "filename longer than 250 chars";
     if (name[0] == '\0') return "empty filename";
     if (name[0] == '/') return "absolute path";
     if (strchr(name, '/') != NULL) return "filename contains '/'";
