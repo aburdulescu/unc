@@ -220,11 +220,51 @@ static long model_resume(long iters)
     return violations;
 }
 
+/* 4. first_mismatch on its own: random hash arrays, no files. Hashes are drawn
+ *    from a tiny alphabet so matches and near-matches are common. */
+static long model_first_mismatch(long iters)
+{
+    long violations = 0, n_same = 0, n_send = 0;
+    for (long it = 0; it < iters; it++) {
+        u64 have[12], want[12];
+        u64 hn = rn(12), wn = rn(12);
+        for (u64 i = 0; i < wn; i++) want[i] = rn(3);
+        u64 keep = rn((u32)hn + 1);                 /* have starts with a copy of want... */
+        for (u64 i = 0; i < hn; i++) have[i] = (i < keep && i < wn) ? want[i] : rn(3);   /* ...then anything */
+
+        u64 idx = 0xdeadbeef;
+        int send = first_mismatch(hn ? have : NULL, hn, wn ? want : NULL, wn, &idx);
+        u64 m = hn < wn ? hn : wn;
+        int ok = 1;
+        if (!send) {
+            n_same++;
+            if (hn != wn) ok = 0;                                         /* "identical" needs equal counts */
+            for (u64 i = 0; ok && i < m; i++) if (have[i] != want[i]) ok = 0;
+        } else {
+            n_send++;
+            if (idx > m) ok = 0;
+            for (u64 i = 0; ok && i < idx; i++) if (have[i] != want[i]) ok = 0;   /* safe: prefix matches */
+            if (ok && idx < m && have[idx] == want[idx]) ok = 0;                 /* minimal: first difference */
+            if (ok && idx == m && hn == wn) ok = 0;                              /* equal arrays must not resend */
+        }
+        if (!ok) {
+            violations++;
+            if (violations <= 5)
+                fprintf(stderr, "VIOLATION first_mismatch case=%ld have_len=%llu want_len=%llu send=%d index=%llu\n",
+                        it, (unsigned long long)hn, (unsigned long long)wn, send, (unsigned long long)idx);
+        }
+    }
+    printf("first_mismatch: %ld cases (%ld identical, %ld send), %ld violations\n", iters, n_same, n_send, violations);
+    return violations;
+}
+
 int main(int argc, char** argv)
 {
     long n_parse = argc > 1 ? atol(argv[1]) : 1000000;
     long n_model = argc > 2 ? atol(argv[2]) : 30000;
     fuzz_parsers(n_parse);
     fuzz_names(n_parse);
-    return model_resume(n_model) == 0 ? 0 : 1;
+    long bad = model_resume(n_model);
+    bad += model_first_mismatch(n_parse);
+    return bad == 0 ? 0 : 1;
 }

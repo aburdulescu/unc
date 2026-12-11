@@ -945,6 +945,27 @@ typedef struct HashResult {
 } HashResult;
 
 static
+int first_mismatch(const u64* have, u64 have_len, const u64* want, u64 want_len, u64* index)
+{
+    *index = 0;
+    int resume = 0;
+    const u64 min_len = (have_len < want_len) ? have_len : want_len;
+    for (u64 i = 0; i < min_len; i += 1) {
+        if (have[i] != want[i]) {
+            *index = i;
+            resume = 1;
+            break;
+        }
+    }
+    // check if file matches but is smaller than new one
+    if (!resume && have_len != want_len) {
+        resume = 1;
+        *index = min_len;
+    }
+    return resume;
+}
+
+static
 Error hash_and_compare(int dir_fd, const char* filename, u8* chunk, MsgFile msg_file, HashResult* result)
 {
     result->resume = 0;
@@ -962,21 +983,7 @@ Error hash_and_compare(int dir_fd, const char* filename, u8* chunk, MsgFile msg_
     }
 
     // check hashes
-    {
-        const u32 min_len = (hashes.len < msg_file.hashes_len) ? hashes.len : msg_file.hashes_len;
-        for (u64 i = 0; i < min_len; i += 1) {
-            if (hashes.ptr[i] != msg_file.hashes[i]) {
-                result->index = i;
-                result->resume = 1;
-                break;
-            }
-        }
-        // check if file matches but is smaller than new one
-        if (!result->resume && hashes.len != msg_file.hashes_len) {
-            result->resume = 1;
-            result->index = min_len;
-        }
-    }
+    result->resume = first_mismatch(hashes.ptr, hashes.len, msg_file.hashes, msg_file.hashes_len, &result->index);
 
     close(fd);
 
