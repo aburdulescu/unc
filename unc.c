@@ -573,8 +573,10 @@ typedef struct MsgResume {
 } MsgResume;
 
 typedef struct MsgChunk {
+    u64 index;
+    u64 hash;
     u32 len;
-    u8* ptr;
+    u8* data;
 } MsgChunk;
 
 enum {
@@ -673,24 +675,28 @@ Error msg_resume_deserialize(MsgResume* self, Buffer b)
 static
 u32 msg_chunk_len(u32 len)
 {
-    return sizeof(u32) + sizeof(u8) * len;
+    return sizeof(u64) + sizeof(u64) + sizeof(u32) + sizeof(u8) * len;
 }
 
 static
 void msg_chunk_serialize(MsgChunk self, Buffer* b)
 {
+    buffer_u64_put(b, self.index);
+    buffer_u64_put(b, self.hash);
     buffer_u32_put(b, self.len);
 
-    // .ptr needs no update since:
+    // .data needs no update since:
     // chunk is already written in the buffer
 }
 
 static
 Error msg_chunk_deserialize(MsgChunk* self, Buffer b)
 {
+    self->index = buffer_u64_get(&b);
+    self->hash = buffer_u64_get(&b);
     self->len = buffer_u32_get(&b);
     // zero copy, need only the ptr
-    buffer_get_ptr(&b, &self->ptr, self->len);
+    buffer_get_ptr(&b, &self->data, self->len);
     return buffer_done(b);
 }
 
@@ -741,9 +747,8 @@ Error send_msg_resume(TcpConnection conn, MsgResume msg)
 }
 
 //
-// buf_ptr layout: [MsgHeader 5][MsgChunk.len 4][chunk bytes, chunk_len max]
-// msg_chunk_serialize writes only the u32 len;
-// the chunk bytes are already in place, written by chunk_read() directly into the buffer.
+// msg_chunk_serialize writes only the index(u64), hash(u64), len(u32);
+// the chunk bytes are already in place, written by chunk_read() directly into the buffer at the end.
 //
 // this is the only special case, the other messages are small enough and most are sent once
 // which means we can be lazy with copies and heap allocs
@@ -1308,6 +1313,12 @@ int cmd_recv(char** args, int args_len)
                     break;
                 }
 
+                if (msg_chunk.index != i) {
+                    fprintf(stderr, "error: received bad index: want %" PRIu64 " have %" PRIu64 "\n", i, msg_chunk.index);
+                    err = "unexpected index";
+                    break;
+                }
+
                 // check chunk len against expected size
                 {
                     const u32 want = (i + 1 < expected_num_chunks) ? msg_file.chunk_len : (u32)(msg_file.size - i * (u64)msg_file.chunk_len);
@@ -1318,14 +1329,14 @@ int cmd_recv(char** args, int args_len)
                     }
                 }
 
-                XXH64_hash_t h = XXH3_64bits(msg_chunk.ptr, msg_chunk.len);
-                if (h != msg_file.hashes[i]) {
+                XXH64_hash_t h = XXH3_64bits(msg_chunk.data, msg_chunk.len);
+                if (h != msg_chunk.hash) {
                     fprintf(stderr, "error: chunk#%" PRIu64 " has diff hash: want %" PRIu64 " have %" PRIu64 "\n", i, msg_file.hashes[i], h);
                     err = "wrong hash";
                     break;
                 }
 
-                err = file_write(fd_part, i * (u64)msg_file.chunk_len, msg_chunk.ptr, msg_chunk.len);
+                err = file_write(fd_part, i * (u64)msg_file.chunk_len, msg_chunk.data, msg_chunk.len);
                 if (err != NULL) {
                     fprintf(stderr, "error: chunk_write: %s\n", err);
                     break;
@@ -1396,7 +1407,7 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, int f
     const u32 msg_len = msg_chunk_len(chunk_len);
     const u32 buf_len = MSG_HEADER_LEN + msg_len;
     u8* buf_ptr = unc_malloc(buf_len);
-    u8* chunk = buf_ptr + MSG_HEADER_LEN + sizeof(u32); // write chunk in place
+    u8* chunk = buf_ptr + MSG_HEADER_LEN + (msg_len - chunk_len); // write chunk in place
 
     err = NULL;
     for (u64 i = msg.index; i < hashes.len; i += 1) {
@@ -1415,7 +1426,12 @@ Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, int f
         }
 
         // update lengths since last chunk can be smaller
-        const MsgChunk msg_chunk = { .len = actual_len, .ptr = chunk };
+        const MsgChunk msg_chunk = {
+            .index = i,
+            .hash = h,
+            .len = actual_len,
+            .data = chunk,
+        };
         const u32 actual_buf_len = MSG_HEADER_LEN + msg_chunk_len(actual_len);
 
         err = send_msg_chunk(conn, msg_chunk, buf_ptr, actual_buf_len);

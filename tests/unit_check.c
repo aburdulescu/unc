@@ -109,9 +109,9 @@ static void fuzz_parsers(long iters)
         {
             MsgChunk m = {0};
             if (msg_chunk_deserialize(&m, (Buffer){ .ptr = h, .len = n }) == NULL) {
-                assert(m.ptr == h + 4 && m.ptr + m.len == h + n);
+                assert(m.data == h + 20 && m.data + m.len == h + n);   /* index u64, hash u64, len u32, data */
                 volatile u8 sink = 0;
-                for (u32 i = 0; i < m.len; i++) sink ^= m.ptr[i];
+                for (u32 i = 0; i < m.len; i++) sink ^= m.data[i];
             }
         }
         free(h);

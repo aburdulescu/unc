@@ -210,8 +210,10 @@ def m_file(size, chunk_len, name, hashes, pad=b''):
     return hdr(FILE, len(p)) + p
 
 
-def m_chunk(data):
-    p = struct.pack('<I', len(data)) + data
+def m_chunk(index, data, hash_=None):
+    """CHUNK frame: u64 index, u64 hash, u32 len, data. hash_ defaults to the real XXH3 of data."""
+    h = xxh3(data) if hash_ is None else hash_
+    p = struct.pack('<QQI', index, h, len(data)) + data
     return hdr(CHUNKMSG, len(p)) + p
 
 
@@ -431,7 +433,7 @@ def failed_update_keeps_old_file(t):
         c = Client()
         c.send(m_handshake(), m_file(len(new), CHUNK, b'a.bin', [xxh3(x) for x in cs]))
         c.reply()
-        c.send(m_chunk(cs[2]))                     # one new chunk, then vanish
+        c.send(m_chunk(2, cs[2]))                     # one new chunk, then vanish
         time.sleep(0.3)
         c.close()
         r.finish()
@@ -462,7 +464,7 @@ def sender_disconnects_then_resumes(t):
         c = Client()
         c.send(m_handshake(), m_file(len(a), CHUNK, b'a.bin', [xxh3(x) for x in cs]))
         c.reply()
-        c.send(m_chunk(cs[0]), m_chunk(cs[1]))
+        c.send(m_chunk(0, cs[0]), m_chunk(1, cs[1]))
         time.sleep(0.3)
         c.close()
         rc, _ = r.finish()
@@ -508,7 +510,7 @@ def size_without_chunks(t):
 def short_chunk_frames(t):
     frames = [rand(100) for _ in range(3)]          # 3 x 100 B for a 3 x 1024 B file
     rc = hostile(t, [m_handshake(), m_file(3 * 1024, 1024, b'short.bin', [xxh3(d) for d in frames])],
-                 chunks=[m_chunk(d) for d in frames])
+                 chunks=[m_chunk(i, d) for i, d in enumerate(frames)])
     expect_rejected(t, rc, 'short.bin')
 
 
@@ -516,7 +518,7 @@ def short_chunk_frames(t):
 def trailing_bytes_after_messages(t):
     data = rand(1000)
     rc = hostile(t, [m_handshake(pad=b'J' * 88), m_file(len(data), CHUNK, b'trail.bin', [xxh3(data)], pad=b'K' * 50)],
-                 chunks=[m_chunk(data)])
+                 chunks=[m_chunk(0, data)])
     expect_rejected(t, rc, 'trail.bin')
 
 
@@ -524,7 +526,7 @@ def trailing_bytes_after_messages(t):
 def num_files_not_one(t):
     data = rand(1000)
     rc = hostile(t, [m_handshake(num_files=2), m_file(len(data), CHUNK, b'two.bin', [xxh3(data)])],
-                 chunks=[m_chunk(data)])
+                 chunks=[m_chunk(0, data)])
     if rc == 0:
         raise Fail('receiver announced 2 files, got 1, and exited 0')
 
@@ -533,7 +535,7 @@ def num_files_not_one(t):
 def control_characters_in_name(t):
     data = rand(1000)
     rc = hostile(t, [m_handshake(), m_file(len(data), CHUNK, b'\x1b[31mRED\x1b[0m\x07bell', [xxh3(data)])],
-                 chunks=[m_chunk(data)])
+                 chunks=[m_chunk(0, data)])
     bad = [n for n in os.listdir(t.dst) if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in n)]
     if bad or rc == 0:
         raise Fail('name with control characters accepted (rc=%s, created: %r)' % (rc, bad))
@@ -543,7 +545,7 @@ def control_characters_in_name(t):
 def control_character_at_end_of_name(t):
     data = rand(1000)
     rc = hostile(t, [m_handshake(), m_file(len(data), CHUNK, b'bell\x07', [xxh3(data)])],
-                 chunks=[m_chunk(data)])
+                 chunks=[m_chunk(0, data)])
     if rc == 0 or os.path.exists(os.path.join(t.dst, 'bell\x07')):
         raise Fail('a name ending in a control character was accepted')
 
@@ -552,7 +554,7 @@ def control_character_at_end_of_name(t):
 def name_with_trailing_nul_rejected(t):
     data = rand(10)
     rc = hostile(t, [m_handshake(), m_file(len(data), CHUNK, b'old-style.bin\0', [xxh3(data)])],
-                 chunks=[m_chunk(data)])
+                 chunks=[m_chunk(0, data)])
     if rc == 0:
         raise Fail('a name with a NUL at the end (old wire format) was accepted')
 
@@ -561,7 +563,7 @@ def name_with_trailing_nul_rejected(t):
 def path_names_rejected(t):
     data = rand(10)
     for name in (b'.', b'..', b'../escape.bin', b'a/b.bin', b'/abs.bin', b'back\\slash.bin', b'nul\0inside'):
-        rc = hostile(t, [m_handshake(), m_file(len(data), CHUNK, name, [xxh3(data)])], chunks=[m_chunk(data)])
+        rc = hostile(t, [m_handshake(), m_file(len(data), CHUNK, name, [xxh3(data)])], chunks=[m_chunk(0, data)])
         if rc == 0:
             raise Fail('name %r accepted' % name)
     stray = sorted(set(os.listdir(t.root)) - {'src', 'dst'} - {n for n in os.listdir(t.root) if n.startswith('recv-')})
@@ -612,6 +614,23 @@ def symlinked_full_file(t):
             raise Fail('the receiver wrote through a symlink called x.bin into victim.bin')
     if rc_r == 0:
         raise Fail('receiver exited 0 although x.bin is a symlink')
+
+
+@test('hostile', 'step-1')
+def chunk_with_wrong_index(t):
+    data = rand(3 * CHUNK)
+    cs = chunks_of(data)
+    rc = hostile(t, [m_handshake(), m_file(len(data), CHUNK, b'idx.bin', [xxh3(x) for x in cs])],
+                 chunks=[m_chunk(0, cs[0]), m_chunk(2, cs[2]), m_chunk(1, cs[1])])   # 2 arrives before 1
+    expect_rejected(t, rc, 'idx.bin')
+
+
+@test('hostile', 'step-1')
+def chunk_with_wrong_hash(t):
+    data = rand(1000)
+    rc = hostile(t, [m_handshake(), m_file(len(data), CHUNK, b'hash.bin', [xxh3(data)])],
+                 chunks=[m_chunk(0, data, hash_=xxh3(data) ^ 1)])
+    expect_rejected(t, rc, 'hash.bin')
 
 
 @test('hostile')
