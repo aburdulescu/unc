@@ -542,7 +542,6 @@ typedef enum MsgKind {
     MSG_KIND_UNKNOWN = 0,
     MSG_KIND_HANDSHAKE,
     MSG_KIND_FILE,
-    MSG_KIND_RESUME,
     MSG_KIND_CHUNK,
     MSG_KIND_DONE,
     MSG_KIND_HAVE,
@@ -1514,29 +1513,8 @@ fail:
 }
 
 static
-Error cmd_send_start(MsgHeader header, TcpConnection conn, Hashes hashes, int file_fd, Buffer header_buf, u32 chunk_len)
+Error cmd_send_chunks(TcpConnection conn, Hashes hashes, u64 index, int file_fd, u32 chunk_len)
 {
-    Buffer msg_buf = { .len = header.msg_len, .ptr = unc_malloc(header.msg_len) };
-    Error err = tcp_recv_all(conn.fd, msg_buf.ptr, msg_buf.len);
-    if (err != NULL) {
-        fprintf(stderr, "error: tcp_recv_all(start): %s\n", err);
-        return err;
-    }
-
-    MsgStart msg = {0};
-    err = msg_start_deserialize(&msg, msg_buf);
-    if (err != NULL) {
-        fprintf(stderr, "error: msg_start_deserialize: %s\n", err);
-        return err;
-    }
-
-    fprintf(stderr, "msg.index = %" PRIu64 "\n", msg.index);
-
-    if (msg.index > hashes.len) {
-        fprintf(stderr, "error: received chunk index is out of bounds\n");
-        return "chunk index out of bounds";
-    }
-
     // here do some "hacks" to avoid alloc and copy of each chunk
     // basically write the chunk directly to the serialized buffer
 
@@ -1545,8 +1523,9 @@ Error cmd_send_start(MsgHeader header, TcpConnection conn, Hashes hashes, int fi
     u8* buf_ptr = unc_malloc(buf_len);
     u8* chunk = buf_ptr + MSG_HEADER_LEN + (msg_len - chunk_len); // write chunk in place
 
-    err = NULL;
-    for (u64 i = msg.index; i < hashes.len; i += 1) {
+    Error err = NULL;
+
+    for (u64 i = index; i < hashes.len; i += 1) {
         u32 actual_len = 0;
         err = file_read(file_fd, i * (u64)chunk_len, chunk, chunk_len, &actual_len);
         if (err != NULL) {
@@ -1576,33 +1555,12 @@ Error cmd_send_start(MsgHeader header, TcpConnection conn, Hashes hashes, int fi
             break;
         }
     }
-    if (err != NULL) return err;
 
-    // wait for done
-    {
-        err = tcp_recv_all(conn.fd, header_buf.ptr, header_buf.len);
-        if (err != NULL) {
-            fprintf(stderr, "error: tcp_recv_all: %s\n", err);
-            return err;
-        }
-
-        header = (MsgHeader){0};
-        err = msg_header_deserialize(&header, header_buf);
-        if (err != NULL) {
-            fprintf(stderr, "error: msg_header_deserialize: %s\n", err);
-            return err;
-        }
-
-        if (header.msg_kind != MSG_KIND_DONE) {
-            fprintf(stderr, "error: unexpected msg: %d\n", header.msg_kind);
-            return "unexpected msg";
-        }
-    }
-
-    return NULL;
+    return err;
 }
 
-static int parse_port(const char* s)
+static
+int parse_port(const char* s)
 {
     char* end = NULL;
     errno = 0;
@@ -1723,48 +1681,39 @@ int cmd_send(char** args, int args_len)
         }
     }
 
-    u8 header_buf_ptr[MSG_HEADER_LEN];
-    Buffer header_buf = { .len = sizeof(header_buf_ptr), .ptr = header_buf_ptr };
+    const u64 num_chunks = file_size / chunk_len + (file_size % chunk_len != 0);
 
-    // recv DONE or RESUME
+    // recv HAVE
+    MsgHave msg_have = {0};
     {
-        Error err = tcp_recv_all(conn.fd, header_buf.ptr, header_buf.len);
+        const u32 msg_len = msg_have_len(num_chunks + 1);
+        Buffer payload = {0};
+        Error err = recv_msg(conn, MSG_KIND_HAVE, msg_len, NULL, &payload);
         if (err != NULL) {
-            fprintf(stderr, "error: tcp_recv_all: %s\n", err);
+            fprintf(stderr, "error: recv(have): %s\n", err);
             goto fail;
         }
-
-        MsgHeader header = {0};
-        err = msg_header_deserialize(&header, header_buf);
+        err = msg_have_deserialize(&msg_have, payload);
         if (err != NULL) {
-            fprintf(stderr, "error: msg_header_deserialize: %s\n", err);
+            fprintf(stderr, "error: msg_have_deserialize: %s\n", err);
             goto fail;
         }
+    }
 
-        if (header.msg_len > UNC_MSG_LEN_MAX)  {
-            fprintf(stderr, "error: msg too big\n");
-            goto fail;
-        }
-
-        err = NULL;
-        switch (header.msg_kind) {
-
-        case MSG_KIND_DONE: {
-            fprintf(stderr, "done\n");
-            err = NULL;
-        } break;
-
-        case MSG_KIND_RESUME: {
-            err = cmd_send_start(header, conn, hashes, file_fd, header_buf, chunk_len);
-        } break;
-
-        default: {
-            err = "unexpected msg";
-            fprintf(stderr, "error: unexpected msg: %" PRIu8 "\n", header.msg_kind);
-        } break;
-
-        }
+    u64 index = 0;
+    if (first_mismatch(msg_have.hashes, msg_have.hashes_len, hashes.ptr, num_chunks, &index)) {
+        send_msg_start(conn, (MsgStart){.index = index});
+        Error err = cmd_send_chunks(conn, hashes, index, file_fd, chunk_len);
         if (err != NULL) goto fail;
+    } else {
+        send_msg(conn, MSG_KIND_SKIP);
+    }
+
+    // recv DONE
+    Error err = recv_msg(conn, MSG_KIND_DONE, 0, NULL, NULL);
+    if (err != NULL) {
+        fprintf(stderr, "error: recv_msg(DONE): %s\n", err);
+        goto fail;
     }
 
     // cleanup
@@ -1780,27 +1729,6 @@ fail:
 
     return 1;
 }
-
-
-// TODO:
-
-/*
-  Today's order: sender hashes everything, sends every hash, receiver compares against its copy, answers RESUME(i), sender reads again from chunk i.
-
-  Proposal:
-  Sender: FILE(name, size, chunk_len), no hashes.
-  Receiver: hashes the chunks of its existing .part or file (it has to read them today too) and sends HAVE(hashes of my chunks), an empty list if it has nothing.
-  Sender: reads chunk 0, hashes it, compares with HAVE[0]. While they match, it moves on without sending. At the first difference (or the end of HAVE) it sends RESUME_AT(i), then streams every chunk from there as CHUNK(index, hash, data).
-  Receiver: checks each chunk against the hash inside its own frame and writes it at index × chunk_len.
-
-  Benefits:
-  A new file starts sending immediately, since HAVE is empty.
-  The sender reads the source once. hash_file, the Hashes type and the up-front pass disappear from the sender.
-  No message holds a list proportional to the sender's file, so the 2 TiB ceiling goes away. HAVE is proportional to what the receiver has, so it can be sent in several messages.
-  The size checks get simpler: the receiver computes the chunk count from size and checks each frame's index and length.
-  The cost. When resuming, a hash list travels from receiver to sender instead of the other way: same size.
-*/
-
 
 int main(int argc, char** argv)
 {
