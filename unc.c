@@ -546,6 +546,8 @@ typedef enum MsgKind {
     MSG_KIND_CHUNK,
     MSG_KIND_DONE,
     MSG_KIND_HAVE,
+    MSG_KIND_SKIP,
+    MSG_KIND_START,
 } MsgKind;
 
 typedef struct MsgHeader {
@@ -565,9 +567,9 @@ typedef struct MsgFile {
     char* name;
 } MsgFile;
 
-typedef struct MsgResume {
+typedef struct MsgStart {
     u64 index;
-} MsgResume;
+} MsgStart;
 
 typedef struct MsgChunk {
     u64 index;
@@ -584,7 +586,7 @@ typedef struct MsgHave {
 enum {
     MSG_HEADER_LEN = sizeof(u8) + sizeof(u32),
     MSG_HANDSHAKE_LEN = sizeof(u32) + sizeof(u32),
-    MSG_RESUME_LEN = sizeof(u64),
+    MSG_START_LEN = sizeof(u64),
 };
 
 static
@@ -651,7 +653,7 @@ Error msg_file_deserialize(MsgFile* self, Buffer b)
 static
 u32 msg_have_len(u32 hashes_len)
 {
-    return sizeof(u32) + hashes_len + sizeof(u64);
+    return sizeof(u32) + hashes_len * sizeof(u64);
 }
 
 static
@@ -667,6 +669,8 @@ static
 Error msg_have_deserialize(MsgHave* self, Buffer b)
 {
     self->hashes_len = buffer_u32_get(&b);
+    if (self->hashes_len > b.len / sizeof(u64)) return "bad hashes_len";
+    self->hashes = unc_malloc(sizeof(u64) * self->hashes_len);
     for (u64 i = 0; i < self->hashes_len; i += 1) {
         self->hashes[i] = buffer_u64_get(&b);
     }
@@ -674,13 +678,13 @@ Error msg_have_deserialize(MsgHave* self, Buffer b)
 }
 
 static
-void msg_resume_serialize(MsgResume self, Buffer* b)
+void msg_start_serialize(MsgStart self, Buffer* b)
 {
     buffer_u64_put(b, self.index);
 }
 
 static
-Error msg_resume_deserialize(MsgResume* self, Buffer b)
+Error msg_start_deserialize(MsgStart* self, Buffer b)
 {
     self->index = buffer_u64_get(&b);
     return b.err;
@@ -745,16 +749,16 @@ Error send_msg_handshake(TcpConnection conn, MsgHandshake msg)
 }
 
 static
-Error send_msg_resume(TcpConnection conn, MsgResume msg)
+Error send_msg_start(TcpConnection conn, MsgStart msg)
 {
-    const u32 msg_len = MSG_RESUME_LEN;
-    u8 buf_ptr[MSG_HEADER_LEN + MSG_RESUME_LEN];
+    const u32 msg_len = MSG_START_LEN;
+    u8 buf_ptr[MSG_HEADER_LEN + MSG_START_LEN];
     const u32 buf_len = sizeof(buf_ptr);
     {
         Buffer buf = { .len = buf_len, .ptr = buf_ptr };
-        const MsgHeader header = { .msg_kind = MSG_KIND_RESUME, .msg_len = msg_len };
+        const MsgHeader header = { .msg_kind = MSG_KIND_START, .msg_len = msg_len };
         msg_header_serialize(header, &buf);
-        msg_resume_serialize(msg, &buf);
+        msg_start_serialize(msg, &buf);
         if (buf.err != NULL) return buf.err;
     }
     return tcp_send_all(conn.fd, buf_ptr, buf_len);
@@ -924,7 +928,7 @@ Error file_write(int fd, u64 offset, const u8* buf, u32 buf_len)
 }
 
 static
-Error file_hash(int fd, u8* chunk, u32 chunk_len, Hashes* hashes)
+Error file_hash(int fd, u8* chunk, u32 chunk_len, const u64* max_chunks, Hashes* hashes)
 {
     Error err = NULL;
 
@@ -943,6 +947,8 @@ Error file_hash(int fd, u8* chunk, u32 chunk_len, Hashes* hashes)
         hashes_append(hashes, h);
 
         i += 1;
+
+        if (max_chunks != NULL && i == *max_chunks) break;
     }
 
     return err;
@@ -1000,12 +1006,12 @@ int first_mismatch(const u64* have, u64 have_len, const u64* want, u64 want_len,
 }
 
 static
-Error open_and_hash(int dir_fd, const char* filename, u8* chunk, u32 chunk_len, Hashes* hashes)
+Error open_and_hash(int dir_fd, const char* filename, u8* chunk, u32 chunk_len, u64 max_chunks, Hashes* hashes)
 {
     int fd = openat(dir_fd, filename, O_RDONLY | O_NOFOLLOW);
     if (fd == -1) return error_from_errno(errno);
 
-    Error err = file_hash(fd, chunk, chunk_len, hashes);
+    Error err = file_hash(fd, chunk, chunk_len, &max_chunks, hashes);
     if (err != NULL) {
         fprintf(stderr, "error: hash_file: %s\n", err);
         close(fd);
@@ -1192,7 +1198,11 @@ int cmd_recv(char** args, int args_len)
         // - append only, always write from first different chunk
 
         // gather hashes
-        Hashes hashes = hashes_init(num_chunks);
+        Hashes hashes = hashes_init(42); // some random initial capacity
+
+        enum CandidateKind {
+            FULL, PART, NONE,
+        } candidate = {0};
 
         // 1. check for part
         struct stat st = {0};
@@ -1220,11 +1230,12 @@ int cmd_recv(char** args, int args_len)
                     fprintf(stderr, "error: %s exists and is not a regular file\n", filename_full);
                     goto fail;
                 }
-                err = open_and_hash(fd_dir, filename_full, chunk, msg_file.chunk_len, &hashes);
+                err = open_and_hash(fd_dir, filename_full, chunk, msg_file.chunk_len, num_chunks + 1, &hashes);
                 if (err != NULL) {
                     fprintf(stderr, "error: open_and_hash(full): %s\n", err);
                     goto fail;
                 }
+                candidate = FULL;
             }
         } else {
             // part exists
@@ -1232,11 +1243,12 @@ int cmd_recv(char** args, int args_len)
                 fprintf(stderr, "error: %s exists and is not a regular file\n", filename_part);
                 goto fail;
             }
-            err = open_and_hash(fd_dir, filename_part, chunk, msg_file.chunk_len, &hashes);
+            err = open_and_hash(fd_dir, filename_part, chunk, msg_file.chunk_len, num_chunks + 1, &hashes);
             if (err != NULL) {
                 fprintf(stderr, "error: open_and_hash(part): %s\n", err);
                 goto fail;
             }
+            candidate = PART;
         }
 
         // send HAVE
@@ -1270,14 +1282,209 @@ int cmd_recv(char** args, int args_len)
             }
 
             err = NULL;
+
             switch (header.msg_kind) {
 
             case MSG_KIND_SKIP: {
+                switch (candidate) {
+                case FULL:  {
+                    err = send_msg(conn, MSG_KIND_DONE);
+                    if (err != NULL) {
+                        fprintf(stderr, "error: send_MsgDone: %s\n", err);
+                        goto fail;
+                    }
+                } break;
 
+                case PART: {
+                    // part exists and matches -> rename to full
+                    int fd = openat(fd_dir, filename_part, O_WRONLY | O_NOFOLLOW);
+                    if (fd == -1) {
+                        fprintf(stderr, "error: open(part): %s\n", strerror(errno));
+                        goto fail;
+                    }
+                    err = file_sync(fd_dir, fd, msg_file.size, filename_part, filename_full);
+                    close(fd);
+                    if (err != NULL) goto fail;
+
+                    err = send_msg(conn, MSG_KIND_DONE);
+                    if (err != NULL) {
+                        fprintf(stderr, "error: send_MsgDone: %s\n", err);
+                        goto fail;
+                    }
+                } break;
+
+                case NONE: {
+                    if (num_chunks != 0) {
+                        fprintf(stderr, "error: no candidate and received skip\n");
+                        goto fail;
+                    }
+
+                    // create empty file
+                    int fd = openat(fd_dir, filename_part, O_WRONLY | O_CREAT | O_NOFOLLOW, S_IRUSR | S_IWUSR);
+                    if (fd_file == -1) {
+                        fprintf(stderr, "error: open: %s\n", strerror(errno));
+                        goto fail;
+                    }
+                    err = file_sync(fd_dir, fd, msg_file.size, filename_part, filename_full);
+                    close(fd);
+                    if (err != NULL) goto fail;
+
+                    err = send_msg(conn, MSG_KIND_DONE);
+                    if (err != NULL) {
+                        fprintf(stderr, "error: send_MsgDone: %s\n", err);
+                        goto fail;
+                    }
+                } break;
+
+                }
             } break;
 
             case MSG_KIND_START: {
+                Buffer msg_buf = { .len = header.msg_len, .ptr = unc_malloc(header.msg_len) };
 
+                err = tcp_recv_all(conn.fd, msg_buf.ptr, msg_buf.len);
+                if (err != NULL) {
+                    fprintf(stderr, "error: tcp_recv_all(start): %s\n", err);
+                    goto fail;
+                }
+
+                MsgStart msg_start = {0};
+                err = msg_start_deserialize(&msg_start, msg_buf);
+                if (err != NULL) {
+                    fprintf(stderr, "error: msg_start_deserialize: %s\n", err);
+                    goto fail;
+                }
+
+                if (msg_start.index > hashes.len) {
+                    fprintf(stderr, "error: index %" PRIu64 " is bigger than hashes len %" PRIu32 "\n", msg_start.index, hashes.len);
+                    goto fail;
+                }
+                if (msg_start.index > num_chunks) {
+                    fprintf(stderr, "error: index %" PRIu64 " is bigger than max chunks %" PRIu64 "\n", msg_start.index, num_chunks);
+                    goto fail;
+                }
+
+                switch (candidate) {
+
+                case FULL: {
+                    // copy to part
+                    int fd_src = openat(fd_dir, filename_full, O_RDONLY | O_NOFOLLOW);
+                    if (fd_src == -1) {
+                        fprintf(stderr, "error: open: %s\n", error_from_errno(errno));
+                        goto fail;
+                    }
+                    int fd_dst = openat(fd_dir, filename_part, O_WRONLY | O_CREAT | O_NOFOLLOW, S_IRUSR | S_IWUSR);
+                    if (fd_dst == -1) {
+                        fprintf(stderr, "error: open: %s\n", error_from_errno(errno));
+                        close(fd_src);
+                        goto fail;
+                    }
+                    err = NULL;
+                    for (u64 i = 0; i < msg_start.index; i += 1) {
+                        u32 n = 0;
+                        const u64 offset = i * (u64)msg_file.chunk_len;
+                        err = file_read(fd_src, offset, chunk, msg_file.chunk_len, &n);
+                        if (err != NULL) {
+                            fprintf(stderr, "error: file_read: %s\n", err);
+                            break;
+                        }
+                        err = file_write(fd_dst, offset, chunk, n);
+                        if (err != NULL) {
+                            fprintf(stderr, "error: file_write: %s\n", err);
+                            break;
+                        }
+                    }
+                    close(fd_src);
+                    close(fd_dst);
+                    if (err != NULL) goto fail;
+                } break;
+
+                case PART: {
+                    // nothing to do
+                } break;
+
+                case NONE: {
+                    if (msg_start.index != 0) {
+                        err = "unexpected index";
+                        fprintf(stderr, "error: unexpected index: must be 0 when SKIP is recv, have %" PRIu64 "\n", msg_start.index);
+                    }
+                } break;
+
+                }
+
+                // 4. recv chunks -> write to part -> rename(part, target) -> send DONE
+
+                fd_file = openat(fd_dir, filename_part, O_WRONLY | O_CREAT | O_NOFOLLOW, S_IRUSR | S_IWUSR);
+                if (fd_file == -1) {
+                    fprintf(stderr, "error: open: %s\n", strerror(errno));
+                    goto fail;
+                }
+
+                const u32 msg_chunk_buf_len = msg_chunk_len(msg_file.chunk_len);
+                u8* msg_chunk_buf_ptr = unc_malloc(msg_chunk_buf_len);
+                Buffer msg_chunk_buf = {.len = msg_chunk_buf_len, .ptr = msg_chunk_buf_ptr };
+
+                err = NULL;
+                for (u64 i = msg_start.index; i < num_chunks; i += 1) {
+                    Buffer payload = {0};
+                    err = recv_msg(conn, MSG_KIND_CHUNK, msg_chunk_buf_len, &msg_chunk_buf, &payload);
+                    if (err != NULL) {
+                        fprintf(stderr, "error: recv(chunk): %s\n", err);
+                        break;
+                    }
+
+                    MsgChunk msg_chunk = {0};
+                    err = msg_chunk_deserialize(&msg_chunk, payload);
+                    if (err != NULL) {
+                        fprintf(stderr, "error: msg_chunk_deserialize: %s\n", err);
+                        break;
+                    }
+
+                    if (msg_chunk.index != i) {
+                        fprintf(stderr, "error: received bad index: want %" PRIu64 " have %" PRIu64 "\n", i, msg_chunk.index);
+                        err = "unexpected index";
+                        break;
+                    }
+
+                    // check chunk len against expected size
+                    {
+                        const u32 want = (i + 1 < num_chunks) ? msg_file.chunk_len : (u32)(msg_file.size - i * (u64)msg_file.chunk_len);
+                        if (msg_chunk.len != want) {
+                            fprintf(stderr, "error: bad chunk length for chunk #%" PRIu64 ": want %" PRIu32 " have %" PRIu32 "\n", i, want, msg_chunk.len);
+                            err = "bad chunk length";
+                            break;
+                        }
+                    }
+
+                    XXH64_hash_t h = XXH3_64bits(msg_chunk.data, msg_chunk.len);
+                    if (h != msg_chunk.hash) {
+                        fprintf(stderr, "error: chunk#%" PRIu64 " has diff hash: want %" PRIu64 " have %" PRIu64 "\n", i, msg_chunk.hash, h);
+                        err = "wrong hash";
+                        break;
+                    }
+
+                    err = file_write(fd_file, i * (u64)msg_file.chunk_len, msg_chunk.data, msg_chunk.len);
+                    if (err != NULL) {
+                        fprintf(stderr, "error: chunk_write: %s\n", err);
+                        break;
+                    }
+                }
+                if (err != NULL) goto fail;
+
+                err = file_sync(fd_dir, fd_file, msg_file.size, filename_part, filename_full);
+                if (err != NULL) {
+                    fprintf(stderr, "error: file_sync: %s\n", err);
+                    goto fail;
+                }
+
+                fprintf(stderr, "file was transferred\n");
+
+                // send DONE
+                err = send_msg(conn, MSG_KIND_DONE);
+                if (err != NULL) {
+                    fprintf(stderr, "error: send_Msg(done): %s\n", err);
+                    goto fail;
+                }
             } break;
 
             default: {
@@ -1287,96 +1494,6 @@ int cmd_recv(char** args, int args_len)
 
             }
             if (err != NULL) goto fail;
-        }
-
-        if (!result.resume) {
-            // send DONE
-            err = send_msg(conn, MSG_KIND_DONE);
-            if (err != NULL) {
-                fprintf(stderr, "error: send_MsgDone: %s\n", err);
-                goto fail;
-            }
-        } else {
-            // send RESUME(index)
-            err = send_msg_resume(conn, (MsgResume){.index = result.index});
-            if (err != NULL) {
-                fprintf(stderr, "error: send_MsgResume: %s\n", err);
-                goto fail;
-            }
-
-            // 4. recv chunks -> write to part -> rename(part, target) -> send DONE
-
-            fd_file = openat(fd_dir, filename_part, O_WRONLY | O_CREAT | O_NOFOLLOW, S_IRUSR | S_IWUSR);
-            if (fd_file == -1) {
-                fprintf(stderr, "error: open: %s\n", strerror(errno));
-                goto fail;
-            }
-
-            const u32 msg_chunk_buf_len = msg_chunk_len(msg_file.chunk_len);
-            u8* msg_chunk_buf_ptr = unc_malloc(msg_chunk_buf_len);
-            Buffer msg_chunk_buf = {.len = msg_chunk_buf_len, .ptr = msg_chunk_buf_ptr };
-
-            err = NULL;
-            for (u64 i = result.index; i < msg_file.hashes_len; i += 1) {
-                Buffer payload = {0};
-                err = recv_msg(conn, MSG_KIND_CHUNK, msg_chunk_buf_len, &msg_chunk_buf, &payload);
-                if (err != NULL) {
-                    fprintf(stderr, "error: recv(chunk): %s\n", err);
-                    break;
-                }
-
-                MsgChunk msg_chunk = {0};
-                err = msg_chunk_deserialize(&msg_chunk, payload);
-                if (err != NULL) {
-                    fprintf(stderr, "error: msg_chunk_deserialize: %s\n", err);
-                    break;
-                }
-
-                if (msg_chunk.index != i) {
-                    fprintf(stderr, "error: received bad index: want %" PRIu64 " have %" PRIu64 "\n", i, msg_chunk.index);
-                    err = "unexpected index";
-                    break;
-                }
-
-                // check chunk len against expected size
-                {
-                    const u32 want = (i + 1 < num_chunks) ? msg_file.chunk_len : (u32)(msg_file.size - i * (u64)msg_file.chunk_len);
-                    if (msg_chunk.len != want) {
-                        fprintf(stderr, "error: bad chunk length for chunk #%" PRIu64 ": want %" PRIu32 " have %" PRIu32 "\n", i, want, msg_chunk.len);
-                        err = "bad chunk length";
-                        break;
-                    }
-                }
-
-                XXH64_hash_t h = XXH3_64bits(msg_chunk.data, msg_chunk.len);
-                if (h != msg_chunk.hash) {
-                    fprintf(stderr, "error: chunk#%" PRIu64 " has diff hash: want %" PRIu64 " have %" PRIu64 "\n", i, msg_file.hashes[i], h);
-                    err = "wrong hash";
-                    break;
-                }
-
-                err = file_write(fd_file, i * (u64)msg_file.chunk_len, msg_chunk.data, msg_chunk.len);
-                if (err != NULL) {
-                    fprintf(stderr, "error: chunk_write: %s\n", err);
-                    break;
-                }
-            }
-            if (err != NULL) goto fail;
-
-            err = file_sync(fd_dir, fd_file, msg_file.size, filename_part, filename_full);
-            if (err != NULL) {
-                fprintf(stderr, "error: file_sync: %s\n", err);
-                goto fail;
-            }
-
-            fprintf(stderr, "file was transferred\n");
-
-            // send DONE
-            err = send_msg(conn, MSG_KIND_DONE);
-            if (err != NULL) {
-                fprintf(stderr, "error: send_Msg(done): %s\n", err);
-                goto fail;
-            }
         }
     }
 
@@ -1397,19 +1514,19 @@ fail:
 }
 
 static
-Error cmd_send_resume(MsgHeader header, TcpConnection conn, Hashes hashes, int file_fd, Buffer header_buf, u32 chunk_len)
+Error cmd_send_start(MsgHeader header, TcpConnection conn, Hashes hashes, int file_fd, Buffer header_buf, u32 chunk_len)
 {
     Buffer msg_buf = { .len = header.msg_len, .ptr = unc_malloc(header.msg_len) };
     Error err = tcp_recv_all(conn.fd, msg_buf.ptr, msg_buf.len);
     if (err != NULL) {
-        fprintf(stderr, "error: tcp_recv_all(resume): %s\n", err);
+        fprintf(stderr, "error: tcp_recv_all(start): %s\n", err);
         return err;
     }
 
-    MsgResume msg = {0};
-    err = msg_resume_deserialize(&msg, msg_buf);
+    MsgStart msg = {0};
+    err = msg_start_deserialize(&msg, msg_buf);
     if (err != NULL) {
-        fprintf(stderr, "error: msg_resume_deserialize: %s\n", err);
+        fprintf(stderr, "error: msg_start_deserialize: %s\n", err);
         return err;
     }
 
@@ -1547,7 +1664,7 @@ int cmd_send(char** args, int args_len)
         const i64 t0 = time_now();
 
         u8* chunk = unc_malloc(chunk_len);
-        Error err = file_hash(file_fd, chunk, chunk_len, &hashes);
+        Error err = file_hash(file_fd, chunk, chunk_len, NULL, &hashes);
         if (err != NULL) {
             fprintf(stderr, "error: hash_file: %s\n", err);
             goto fail;
@@ -1597,8 +1714,6 @@ int cmd_send(char** args, int args_len)
             .chunk_len = chunk_len,
             .name_len = name_len,
             .name = name,
-            .hashes_len = hashes.len,
-            .hashes = hashes.ptr,
         };
 
         err = send_msg_file(conn, msg);
@@ -1640,7 +1755,7 @@ int cmd_send(char** args, int args_len)
         } break;
 
         case MSG_KIND_RESUME: {
-            err = cmd_send_resume(header, conn, hashes, file_fd, header_buf, chunk_len);
+            err = cmd_send_start(header, conn, hashes, file_fd, header_buf, chunk_len);
         } break;
 
         default: {
