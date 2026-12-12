@@ -35,6 +35,7 @@
 #include <inttypes.h>
 #include <stdlib.h>
 #include <time.h>
+#include <stdbool.h>
 
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1040,6 +1041,16 @@ Error file_sync(int base_dir_fd, int file_fd, u64 size, const char* src_name, co
 }
 
 static
+int parse_port(const char* s)
+{
+    char* end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v < 1 || v > 65535) return -1;
+    return (int)v;
+}
+
+static
 int cmd_recv(char** args, int args_len)
 {
     if (args_len < 1) {
@@ -1047,11 +1058,6 @@ int cmd_recv(char** args, int args_len)
         return 1;
     }
     const char* files_dir = args[0];
-
-    if (strlen(files_dir) >= UNC_PATH_MAX - 256) {   // leave room for name + ".part"
-        fprintf(stderr, "error: DIRPATH too long\n");
-        return 1;
-    }
 
     const char* address = "0.0.0.0";
     const int port = 10224;
@@ -1177,19 +1183,8 @@ int cmd_recv(char** args, int args_len)
             }
         }
 
-        // short:
+        // choosing a candidate:
         // use part if exists -> otherwise, use full if exists -> otherwise, transfer from scratch
-        //
-        // long:
-        // sender sends: FILE{file_name, file_size, file_hashes[N]}
-        // receiver:
-        // 1. check for part -> hash it -> if complete send DONE -> else, send back index of 1st diff chunk(K) -> RESUME{K}
-        // 2. check for full -> hash it -> if complete send DONE -> else, rename to part, send back index of 1st diff chunk(K) -> RESUME{K}
-        // 3. part and full not exist -> RESUME{0}
-        // 4. if RESUME was sent -> recv chunks -> write to part -> rename(part, target) -> send DONE
-        //
-        // NOTES:
-        // - append only, always write from first different chunk
 
         // gather hashes
         Hashes hashes = hashes_init(42); // some random initial capacity
@@ -1200,7 +1195,7 @@ int cmd_recv(char** args, int args_len)
             CANDIDATE_KIND_FULL,
         } candidate_kind = CANDIDATE_KIND_NONE;
 
-        // 1. check for part
+        // check for part
         struct stat st = {0};
         if (fstatat(fd_dir, filename_part, &st, AT_SYMLINK_NOFOLLOW) == -1) {
             if (errno != ENOENT) {
@@ -1210,7 +1205,7 @@ int cmd_recv(char** args, int args_len)
 
             // errno == ENOENT -> part does not exist
 
-            // 2. check for full
+            // check for full
             if (fstatat(fd_dir, msg_file.name, &st, AT_SYMLINK_NOFOLLOW) == -1) {
                 if (errno != ENOENT) {
                     fprintf(stderr, "error: stat(full): %s\n", strerror(errno));
@@ -1219,7 +1214,7 @@ int cmd_recv(char** args, int args_len)
 
                 // errno == ENOENT -> full does not exist
 
-                // 3. part and full do not exist
+                // part and full do not exist
             } else {
                 // full exists
                 if (!S_ISREG(st.st_mode)) {
@@ -1510,16 +1505,6 @@ fail:
 }
 
 static
-int parse_port(const char* s)
-{
-    char* end = NULL;
-    errno = 0;
-    long v = strtol(s, &end, 10);
-    if (errno != 0 || end == s || *end != '\0' || v < 1 || v > 65535) return -1;
-    return (int)v;
-}
-
-static
 int cmd_send(char** args, int args_len)
 {
     if (args_len < 3) {
@@ -1543,6 +1528,8 @@ int cmd_send(char** args, int args_len)
     int file_fd = -1;
     u64 file_size = 0;
     TcpConnection conn = {.fd = -1};
+
+    i64 t0 = time_now();
 
     // open the file
     {
@@ -1635,12 +1622,11 @@ int cmd_send(char** args, int args_len)
         }
     }
 
-    int started = 0;
+    u64 transfer_size = 0;
+    bool started = 0;
 
     // hash and send
     {
-        i64 t0 = time_now();
-
         // here do some "hacks" to avoid alloc and copy of each chunk
         // basically write the chunk directly to the serialized buffer
 
@@ -1686,10 +1672,10 @@ int cmd_send(char** args, int args_len)
                     fprintf(stderr, "error: send_MsgChunk: %s\n", err);
                     goto fail;
                 }
+
+                transfer_size += actual_len;
             }
         }
-
-        fprintf(stderr, "perf: hash and send %.6f ms\n", time_delta(t0));
     }
 
     if (!started) {
@@ -1716,6 +1702,13 @@ int cmd_send(char** args, int args_len)
         fprintf(stderr, "error: recv_msg(DONE): %s\n", err);
         goto fail;
     }
+
+    fprintf(stderr,
+            "%s: size %.3f MiB transfer %.3f MiB time %.3f s\n",
+            filepath_base(filepath),
+            (double)file_size / 1024.0 / 1024.0,
+            (double)transfer_size / 1024.0 / 1024.0,
+            time_delta(t0) / 1000.0);
 
     // cleanup
     if (file_fd != -1) close(file_fd);
