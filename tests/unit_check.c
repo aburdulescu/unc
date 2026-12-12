@@ -1,7 +1,8 @@
 /* unit_check.c - in-process checks of unc's parsers and resume decision.
  *
  * Includes ../unc.c directly (with main renamed), so it calls the real static
- * functions: msg_file_deserialize & co, filename_validate and hash_and_compare.
+ * functions: msg_file_deserialize & co, filename_validate, open_and_hash and
+ * first_mismatch.
  * It depends on those internal names; update it when you rename them.
  *
  * Build and run (unc_test.py --unit does this for you):
@@ -16,7 +17,8 @@
  *    path component with no NUL and no control characters. Names travel
  *    without a NUL; the receiver adds one after name_len bytes.
  * 3. Resume model: random (existing file, wanted file) pairs through
- *    hash_and_compare. The resume index must be safe (the skipped prefix is
+ *    open_and_hash (the receiver's HAVE, at most num_chunks + 1 hashes) and
+ *    first_mismatch (the sender's decision). The resume index must be safe (the skipped prefix is
  *    really equal), minimal, and keeping existing[:idx] + sending wanted[idx:]
  *    must rebuild the wanted file exactly.
  */
@@ -64,7 +66,7 @@ static void check_name_is_safe(const char* name, u32 name_len)
 
 static void fuzz_parsers(long iters)
 {
-    long file_ok = 0;
+    long file_ok = 0, have_ok = 0;
     for (long it = 0; it < iters; it++) {
         u8 tmp[600];
         u32 n = 0;
@@ -72,18 +74,21 @@ static void fuzz_parsers(long iters)
         if (mode == 0) {                       /* pure noise */
             n = rn(300);
             for (u32 i = 0; i < n; i++) tmp[i] = (u8)rnd();
-        } else {                               /* plausible MsgFile, then mutated */
-            u32 name_len = (mode == 1) ? 1 + rn(40) : rn(300);
-            u32 hashes_len = rn(20);
+        } else if (mode == 1) {                /* plausible MsgFile, then mutated */
+            u32 name_len = rn(4) ? 1 + rn(40) : rn(300);
             u32 chunk_len = (rn(4) == 0) ? (u32)rnd() : 1 + rn(1u << 20);
             put_le(tmp, &n, rnd(), 8);
             put_le(tmp, &n, chunk_len, 4);
-            put_le(tmp, &n, name_len, 4);
+            put_le(tmp, &n, (rn(4) == 0) ? (u32)rnd() : name_len, 4);
             for (u32 i = 0; i < name_len; i++) tmp[n++] = (rn(8) == 0) ? 0 : (u8)"ab/.\\x"[rn(6)];
-            if (name_len && rn(3)) tmp[n - 1] = 0;
+            if (rn(6) == 0) for (u32 k = 1 + rn(8); k > 0; k--) tmp[n++] = (u8)rnd();   /* trailing junk */
+            for (int k = (int)rn(4); k > 0; k--) if (n) tmp[rn(n)] = (u8)rnd();
+            if (rn(4) == 0 && n) n = rn(n);
+        } else {                               /* plausible MsgHave, then mutated */
+            u32 hashes_len = rn(30);
             put_le(tmp, &n, (rn(4) == 0) ? (u32)rnd() : hashes_len, 4);
             for (u32 i = 0; i < hashes_len; i++) put_le(tmp, &n, rnd(), 8);
-            for (int k = (int)rn(4); k > 0; k--) if (n) tmp[rn(n)] = (u8)rnd();
+            for (int k = (int)rn(3); k > 0; k--) if (n) tmp[rn(n)] = (u8)rnd();
             if (rn(4) == 0 && n) n = rn(n);
         }
         u8* h = heap_copy(tmp, n);
@@ -94,17 +99,25 @@ static void fuzz_parsers(long iters)
                 file_ok++;
                 assert(mf.chunk_len >= 1 && mf.chunk_len <= UNC_CHUNK_LEN_MAX);
                 assert(mf.name_len >= 1 && mf.name_len <= UNC_NAME_MAX);
-                assert(20ull + mf.name_len + 8ull * mf.hashes_len == n);   /* no trailing bytes */
+                assert(16ull + mf.name_len == n);   /* size, chunk_len, name_len, name; no trailing bytes */
                 volatile u8 sink = 0;
                 for (u32 i = 0; i < mf.name_len; i++) sink ^= (u8)mf.name[i];
-                for (u32 i = 0; i < mf.hashes_len; i++) sink ^= (u8)mf.hashes[i];
                 if (filename_validate(mf.name, mf.name_len) == NULL) check_name_is_safe(mf.name, mf.name_len);
             }
             free(mf.name);
-            free(mf.hashes);
+        }
+        {
+            MsgHave m = {0};
+            if (msg_have_deserialize(&m, (Buffer){ .ptr = h, .len = n }) == NULL) {
+                have_ok++;
+                assert(4ull + 8ull * m.hashes_len == n);
+                volatile u64 sink = 0;
+                for (u32 i = 0; i < m.hashes_len; i++) sink ^= m.hashes[i];
+            }
+            free(m.hashes);
         }
         { MsgHandshake m = {0}; if (msg_handshake_deserialize(&m, (Buffer){ .ptr = h, .len = n }) == NULL) assert(n == 8); }
-        { MsgResume m = {0};    if (msg_resume_deserialize(&m, (Buffer){ .ptr = h, .len = n }) == NULL) assert(n >= 8); }
+        { MsgStart m = {0};     if (msg_start_deserialize(&m, (Buffer){ .ptr = h, .len = n }) == NULL) assert(n >= 8); }
         { MsgHeader m = {0};    if (msg_header_deserialize(&m, (Buffer){ .ptr = h, .len = n }) == NULL) assert(n == 5); }
         {
             MsgChunk m = {0};
@@ -116,7 +129,7 @@ static void fuzz_parsers(long iters)
         }
         free(h);
     }
-    printf("parsers: %ld inputs, %ld accepted as MsgFile, no assertion or sanitizer failures\n", iters, file_ok);
+    printf("parsers: %ld inputs, %ld accepted as MsgFile, %ld as MsgHave, no assertion or sanitizer failures\n", iters, file_ok, have_ok);
 }
 
 static void fuzz_names(long iters)
@@ -185,10 +198,14 @@ static long model_resume(long iters)
         u64 wh[16];
         u32 nW = (wl + CL - 1) / CL;
         for (u32 i = 0; i < nW; i++) wh[i] = XXH3_64bits(W + i * CL, (wl - i * CL < CL) ? wl - i * CL : CL);
-        MsgFile mf = { .size = wl, .chunk_len = CL, .hashes_len = nW, .hashes = wh };
-        HashResult r;
-        Error e = hash_and_compare(AT_FDCWD, path, chunkbuf, mf, &r);   /* path is absolute, so the dir fd is ignored */
+        /* what the receiver does: hash at most num_chunks + 1 chunks of its file (HAVE) */
+        Hashes have = hashes_init(4);
+        Error e = open_and_hash(AT_FDCWD, path, chunkbuf, CL, (u64)nW + 1, &have);   /* absolute path: dir fd ignored */
         assert(e == NULL);
+        /* what the sender does with HAVE */
+        struct { int resume; u64 index; } r;
+        r.resume = first_mismatch(have.ptr, have.len, wh, nW, &r.index);
+        free(have.ptr);
 
         u32 nE = (el + CL - 1) / CL, m = nE < nW ? nE : nW;
         int ok = 1;
