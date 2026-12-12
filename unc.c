@@ -621,7 +621,7 @@ Error msg_handshake_deserialize(MsgHandshake* self, Buffer b)
 static
 u32 msg_file_len(u32 name_len)
 {
-    return sizeof(u64) + sizeof(u32) + sizeof(u32) + sizeof(char) * name_len + sizeof(u32);
+    return sizeof(u64) + sizeof(u32) + sizeof(u32) + sizeof(char) * name_len;
 }
 
 static
@@ -686,7 +686,7 @@ static
 Error msg_start_deserialize(MsgStart* self, Buffer b)
 {
     self->index = buffer_u64_get(&b);
-    return b.err;
+    return buffer_done(b);
 }
 
 static
@@ -817,20 +817,41 @@ Error send_msg_have(TcpConnection conn, MsgHave msg)
     return tcp_send_all(conn.fd, buf_ptr, buf_len);
 }
 
-// helper to receive messages on the receiver end
-// for sender, keep using step-by-step flow: recv(h) -> deser(h) -> recv(p) -> deser(p)
 static
-Error recv_msg(TcpConnection conn, MsgKind want, u32 msg_len_max, const Buffer* payload_buf, Buffer* payload)
+Error recv_header(TcpConnection conn, MsgKind want, MsgHeader* header)
 {
     u8 header_buf[MSG_HEADER_LEN];
     Error err = tcp_recv_all(conn.fd, header_buf, sizeof(header_buf));
     if (err) return err;
 
-    MsgHeader header = {0};
-    err = msg_header_deserialize(&header, (Buffer){ .ptr = header_buf, .len = sizeof(header_buf) });
+    MsgHeader h = {0};
+    err = msg_header_deserialize(&h, (Buffer){ .ptr = header_buf, .len = sizeof(header_buf) });
     if (err) return err;
 
-    if (header.msg_kind != want) return "unexpected message";
+    if (h.msg_kind != want) return "unexpected message";
+
+    if (header != NULL) *header = h;
+
+    return NULL;
+}
+
+static
+Error recv_msg_empty(TcpConnection conn, MsgKind want)
+{
+    MsgHeader h = {0};
+    Error err = recv_header(conn, want, &h);
+    if (err) return err;
+    if (h.msg_len != 0) return "msg not empty";
+    return NULL;
+}
+
+static
+Error recv_msg(TcpConnection conn, MsgKind want, u32 msg_len_max, const Buffer* payload_buf, Buffer* payload)
+{
+    MsgHeader header = {0};
+    Error err = recv_header(conn, want, &header);
+    if (err) return err;
+
     if (header.msg_len > msg_len_max) return "message too big";
 
     u8* buf = NULL;
@@ -1200,8 +1221,10 @@ int cmd_recv(char** args, int args_len)
         Hashes hashes = hashes_init(42); // some random initial capacity
 
         enum CandidateKind {
-            FULL, PART, NONE,
-        } candidate = {0};
+            CANDIDATE_KIND_NONE,
+            CANDIDATE_KIND_PART,
+            CANDIDATE_KIND_FULL,
+        } candidate_kind = CANDIDATE_KIND_NONE;
 
         // 1. check for part
         struct stat st = {0};
@@ -1234,7 +1257,7 @@ int cmd_recv(char** args, int args_len)
                     fprintf(stderr, "error: open_and_hash(full): %s\n", err);
                     goto fail;
                 }
-                candidate = FULL;
+                candidate_kind = CANDIDATE_KIND_FULL;
             }
         } else {
             // part exists
@@ -1247,7 +1270,7 @@ int cmd_recv(char** args, int args_len)
                 fprintf(stderr, "error: open_and_hash(part): %s\n", err);
                 goto fail;
             }
-            candidate = PART;
+            candidate_kind = CANDIDATE_KIND_PART;
         }
 
         // send HAVE
@@ -1285,8 +1308,8 @@ int cmd_recv(char** args, int args_len)
             switch (header.msg_kind) {
 
             case MSG_KIND_SKIP: {
-                switch (candidate) {
-                case FULL:  {
+                switch (candidate_kind) {
+                case CANDIDATE_KIND_FULL:  {
                     err = send_msg(conn, MSG_KIND_DONE);
                     if (err != NULL) {
                         fprintf(stderr, "error: send_MsgDone: %s\n", err);
@@ -1294,7 +1317,7 @@ int cmd_recv(char** args, int args_len)
                     }
                 } break;
 
-                case PART: {
+                case CANDIDATE_KIND_PART: {
                     // part exists and matches -> rename to full
                     int fd = openat(fd_dir, filename_part, O_WRONLY | O_NOFOLLOW);
                     if (fd == -1) {
@@ -1312,7 +1335,7 @@ int cmd_recv(char** args, int args_len)
                     }
                 } break;
 
-                case NONE: {
+                case CANDIDATE_KIND_NONE: {
                     if (num_chunks != 0) {
                         fprintf(stderr, "error: no candidate and received skip\n");
                         goto fail;
@@ -1363,9 +1386,9 @@ int cmd_recv(char** args, int args_len)
                     goto fail;
                 }
 
-                switch (candidate) {
+                switch (candidate_kind) {
 
-                case FULL: {
+                case CANDIDATE_KIND_FULL: {
                     // copy to part
                     int fd_src = openat(fd_dir, filename_full, O_RDONLY | O_NOFOLLOW);
                     if (fd_src == -1) {
@@ -1398,14 +1421,14 @@ int cmd_recv(char** args, int args_len)
                     if (err != NULL) goto fail;
                 } break;
 
-                case PART: {
+                case CANDIDATE_KIND_PART: {
                     // nothing to do
                 } break;
 
-                case NONE: {
+                case CANDIDATE_KIND_NONE: {
                     if (msg_start.index != 0) {
                         err = "unexpected index";
-                        fprintf(stderr, "error: unexpected index: must be 0 when SKIP is recv, have %" PRIu64 "\n", msg_start.index);
+                        fprintf(stderr, "error: unexpected index: must be 0 when no file exists, have %" PRIu64 "\n", msg_start.index);
                     }
                 } break;
 
@@ -1702,15 +1725,26 @@ int cmd_send(char** args, int args_len)
 
     u64 index = 0;
     if (first_mismatch(msg_have.hashes, msg_have.hashes_len, hashes.ptr, num_chunks, &index)) {
-        send_msg_start(conn, (MsgStart){.index = index});
-        Error err = cmd_send_chunks(conn, hashes, index, file_fd, chunk_len);
-        if (err != NULL) goto fail;
+        Error err = send_msg_start(conn, (MsgStart){.index = index});
+        if (err != NULL) {
+            fprintf(stderr, "error: send_msg_start: %s\n", err);
+            goto fail;
+        }
+        err = cmd_send_chunks(conn, hashes, index, file_fd, chunk_len);
+        if (err != NULL) {
+            fprintf(stderr, "error: cmd_send_chunks: %s\n", err);
+            goto fail;
+        }
     } else {
-        send_msg(conn, MSG_KIND_SKIP);
+        Error err = send_msg(conn, MSG_KIND_SKIP);
+        if (err != NULL) {
+            fprintf(stderr, "error: send_msg_skip: %s\n", err);
+            goto fail;
+        }
     }
 
     // recv DONE
-    Error err = recv_msg(conn, MSG_KIND_DONE, 0, NULL, NULL);
+    Error err = recv_msg_empty(conn, MSG_KIND_DONE);
     if (err != NULL) {
         fprintf(stderr, "error: recv_msg(DONE): %s\n", err);
         goto fail;
