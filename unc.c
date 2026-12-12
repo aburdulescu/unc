@@ -1321,7 +1321,7 @@ int cmd_recv(char** args, int args_len)
 
                     // create empty file
                     int fd = openat(fd_dir, filename_part, O_WRONLY | O_CREAT | O_NOFOLLOW, S_IRUSR | S_IWUSR);
-                    if (fd_file == -1) {
+                    if (fd == -1) {
                         fprintf(stderr, "error: open: %s\n", strerror(errno));
                         goto fail;
                     }
