@@ -672,6 +672,30 @@ def start_beyond_end_of_file(t):
             raise Fail('end.bin was changed')
 
 
+@test('hostile', 'skip-size')
+def skip_promotes_part_of_wrong_size(t):
+    # a 1000-byte .part; the client claims the file is 8 GiB and says SKIP.
+    # The receiver must not promote the .part: the sizes differ, so it can't be complete.
+    with open(os.path.join(t.dst, 'sk.bin.part'), 'wb') as f:
+        f.write(rand(1000))
+    rc = hostile(t, [m_handshake(), m_file(8 * 1024 ** 3, CHUNK, b'sk.bin')], start='skip')
+    expect_rejected(t, rc, 'sk.bin')
+
+
+@test('hostile', 'skip-size')
+def skip_on_full_file_of_wrong_size(t):
+    # the receiver has a 1000-byte sk2.bin; the client says the file is 5000 bytes, then SKIP.
+    # Answering DONE would tell the sender the receiver has a file it doesn't have.
+    old = rand(1000)
+    t.transfer('sk2.bin', old)
+    rc = hostile(t, [m_handshake(), m_file(5000, CHUNK, b'sk2.bin')], start='skip')
+    if rc == 0:
+        raise Fail('receiver answered DONE for a file of a different size')
+    with open(os.path.join(t.dst, 'sk2.bin'), 'rb') as f:
+        if f.read() != old:
+            raise Fail('sk2.bin was changed')
+
+
 @test('hostile')
 def name_of_250_characters(t):
     t.transfer('n' * 246 + '.bin', rand(1000))
@@ -772,6 +796,113 @@ def send_rejects_bad_port(t):
             raise Fail('port %r: rc=%s' % (port, rc))
         if 'port' not in err.lower():
             raise Fail('port %r was not reported as a bad port: %r' % (port, err.strip().splitlines()[-1] if err.strip() else ''))
+
+
+@test('sender', 'extra-args')
+def send_rejects_extra_arguments(t):
+    # "unc send HOST PORT a b" must not quietly send only a
+    a = t.write_src('x1.bin', rand(10))
+    b = t.write_src('x2.bin', rand(10))
+    with Receiver(t, t.dst) as r:
+        rc, err, _ = send(None, timeout=5, argv=['127.0.0.1', str(PORT), a, b])
+        r.kill()
+    if rc == 0:
+        raise Fail('unc send with two files exited 0 (sent only the first)')
+    if 'usage' not in err:
+        raise Fail('no usage line: %r' % err.strip()[-200:])
+
+
+@test('sender', 'dial-reason')
+def refused_connection_says_refused(t):
+    p = t.write_src('r.bin', rand(10))
+    rc, err, _ = send(p, timeout=10)
+    last = err.strip().splitlines()[-1] if err.strip() else ''
+    if rc == 0:
+        raise Fail('exited 0 with no receiver')
+    if 'refused' not in last.lower():
+        raise Fail('last line does not say why: %r' % last)
+
+
+@test('cli', 'usage-help')
+def help_and_no_arguments(t):
+    for argv in ([], ['-h'], ['--help']):
+        r = subprocess.run([UNC] + argv, stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, errors='replace', timeout=5, env=ENV)
+        out = r.stdout + r.stderr
+        if 'unc send' not in out or 'unc recv' not in out:
+            raise Fail('unc %s does not show both commands: %r' % (' '.join(argv), out.strip()[-200:]))
+        if argv and r.returncode != 0:
+            raise Fail('unc %s exited %d; asking for help is not an error' % (' '.join(argv), r.returncode))
+
+
+def recv_exact(sock, n):
+    b = b''
+    while len(b) < n:
+        c = sock.recv(n - len(b))
+        if not c:
+            return None
+        b += c
+    return b
+
+
+def recv_frame(sock):
+    """(type, payload) from the real sender, or None when it closed"""
+    h = recv_exact(sock, 5)
+    if h is None:
+        return None
+    k, n = struct.unpack('<BI', h)
+    p = recv_exact(sock, n)
+    return None if p is None else (k, p)
+
+
+@test('sender', 'changed-while-sending')
+def source_shrinks_while_sending(t):
+    # A fake receiver accepts the real sender, sends an empty HAVE, lets the sender
+    # fill the socket, then truncates the source to one chunk. The sender must notice
+    # (a read shorter than FILE promised) instead of sending chunks of the wrong length.
+    size = 64 * CHUNK
+    p = t.write_src('shrink.bin', rand(size))
+    ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    ls.bind(('0.0.0.0', PORT))
+    ls.listen(1)
+    sp = subprocess.Popen([UNC, 'send', '127.0.0.1', str(PORT), p], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=ENV)
+    bad = None
+    try:
+        ls.settimeout(10)
+        c, _ = ls.accept()
+        ls.close()
+        c.settimeout(10)
+        recv_frame(c)                                # HANDSHAKE
+        k, payload = recv_frame(c)                   # FILE
+        fsize, cl = struct.unpack('<QI', payload[:12])
+        c.sendall(hdr(HAVE, 4) + struct.pack('<I', 0))
+        time.sleep(0.3)                              # the sender blocks on a full socket
+        os.truncate(p, CHUNK)
+        while True:
+            f = recv_frame(c)
+            if f is None:
+                break
+            k, payload = f
+            if k == CHUNKMSG:
+                i, _, n = struct.unpack('<QQI', payload[:20])
+                want = min(cl, fsize - i * cl)
+                if n != want and bad is None:
+                    bad = (i, n, want)
+                    break
+        c.close()
+    finally:
+        try:
+            sp.wait(15)
+        except subprocess.TimeoutExpired:
+            sp.kill()
+            sp.wait()
+        err = sp.stderr.read().decode(errors='replace')
+    if bad is not None:
+        raise Fail('sender sent chunk %d with %d bytes, FILE promised %d (source shrank)' % bad)
+    if sp.returncode == 0:
+        raise Fail('sender exited 0 although its file shrank: %r' % err.strip()[-200:])
 
 
 @test('sender', 'hash-before-dial')

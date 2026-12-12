@@ -1,8 +1,10 @@
 /* unit_check.c - in-process checks of unc's parsers and resume decision.
  *
  * Includes ../unc.c directly (with main renamed), so it calls the real static
- * functions: msg_file_deserialize & co, filename_validate, open_and_hash and
- * first_mismatch.
+ * functions: msg_file_deserialize & co, filename_validate and open_and_hash.
+ * The sender's skip-or-start decision is inline in cmd_send now, so the resume
+ * model uses its own copy of the rule (spec_decision); the end-to-end tests in
+ * unc_test.py check the real sender.
  * It depends on those internal names; update it when you rename them.
  *
  * Build and run (unc_test.py --unit does this for you):
@@ -18,7 +20,7 @@
  *    without a NUL; the receiver adds one after name_len bytes.
  * 3. Resume model: random (existing file, wanted file) pairs through
  *    open_and_hash (the receiver's HAVE, at most num_chunks + 1 hashes) and
- *    first_mismatch (the sender's decision). The resume index must be safe (the skipped prefix is
+ *    spec_decision (the sender's rule). The resume index must be safe (the skipped prefix is
  *    really equal), minimal, and keeping existing[:idx] + sending wanted[idx:]
  *    must rebuild the wanted file exactly.
  */
@@ -27,6 +29,18 @@
 #undef main
 
 #include <assert.h>
+
+/* The sender's rule, as a spec: walk the wanted chunks; the first one the
+ * receiver lacks or has different is where START goes. If all match, START at
+ * want_len when the receiver has more, else nothing to send (SKIP). */
+static int spec_decision(const u64* have, u64 have_len, const u64* want, u64 want_len, u64* index)
+{
+    for (u64 i = 0; i < want_len; i++)
+        if (i >= have_len || have[i] != want[i]) { *index = i; return 1; }
+    *index = want_len;
+    return have_len != want_len;
+}
+
 
 static u64 rng_state = 0x9E3779B97F4A7C15ULL;
 
@@ -204,7 +218,7 @@ static long model_resume(long iters)
         assert(e == NULL);
         /* what the sender does with HAVE */
         struct { int resume; u64 index; } r;
-        r.resume = first_mismatch(have.ptr, have.len, wh, nW, &r.index);
+        r.resume = spec_decision(have.ptr, have.len, wh, nW, &r.index);
         free(have.ptr);
 
         u32 nE = (el + CL - 1) / CL, m = nE < nW ? nE : nW;
@@ -237,44 +251,6 @@ static long model_resume(long iters)
     return violations;
 }
 
-/* 4. first_mismatch on its own: random hash arrays, no files. Hashes are drawn
- *    from a tiny alphabet so matches and near-matches are common. */
-static long model_first_mismatch(long iters)
-{
-    long violations = 0, n_same = 0, n_send = 0;
-    for (long it = 0; it < iters; it++) {
-        u64 have[12], want[12];
-        u64 hn = rn(12), wn = rn(12);
-        for (u64 i = 0; i < wn; i++) want[i] = rn(3);
-        u64 keep = rn((u32)hn + 1);                 /* have starts with a copy of want... */
-        for (u64 i = 0; i < hn; i++) have[i] = (i < keep && i < wn) ? want[i] : rn(3);   /* ...then anything */
-
-        u64 idx = 0xdeadbeef;
-        int send = first_mismatch(hn ? have : NULL, hn, wn ? want : NULL, wn, &idx);
-        u64 m = hn < wn ? hn : wn;
-        int ok = 1;
-        if (!send) {
-            n_same++;
-            if (hn != wn) ok = 0;                                         /* "identical" needs equal counts */
-            for (u64 i = 0; ok && i < m; i++) if (have[i] != want[i]) ok = 0;
-        } else {
-            n_send++;
-            if (idx > m) ok = 0;
-            for (u64 i = 0; ok && i < idx; i++) if (have[i] != want[i]) ok = 0;   /* safe: prefix matches */
-            if (ok && idx < m && have[idx] == want[idx]) ok = 0;                 /* minimal: first difference */
-            if (ok && idx == m && hn == wn) ok = 0;                              /* equal arrays must not resend */
-        }
-        if (!ok) {
-            violations++;
-            if (violations <= 5)
-                fprintf(stderr, "VIOLATION first_mismatch case=%ld have_len=%llu want_len=%llu send=%d index=%llu\n",
-                        it, (unsigned long long)hn, (unsigned long long)wn, send, (unsigned long long)idx);
-        }
-    }
-    printf("first_mismatch: %ld cases (%ld identical, %ld send), %ld violations\n", iters, n_same, n_send, violations);
-    return violations;
-}
-
 int main(int argc, char** argv)
 {
     long n_parse = argc > 1 ? atol(argv[1]) : 1000000;
@@ -282,6 +258,5 @@ int main(int argc, char** argv)
     fuzz_parsers(n_parse);
     fuzz_names(n_parse);
     long bad = model_resume(n_model);
-    bad += model_first_mismatch(n_parse);
     return bad == 0 ? 0 : 1;
 }
