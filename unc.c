@@ -999,32 +999,6 @@ Error filename_validate(const char* name, u32 name_len)
     return NULL;
 }
 
-typedef struct HashResult {
-    int resume;
-    u64 index;
-} HashResult;
-
-static
-int first_mismatch(const u64* have, u64 have_len, const u64* want, u64 want_len, u64* index)
-{
-    *index = 0;
-    int resume = 0;
-    const u64 min_len = (have_len < want_len) ? have_len : want_len;
-    for (u64 i = 0; i < min_len; i += 1) {
-        if (have[i] != want[i]) {
-            *index = i;
-            resume = 1;
-            break;
-        }
-    }
-    // check if file matches but is smaller than new one
-    if (!resume && have_len != want_len) {
-        resume = 1;
-        *index = min_len;
-    }
-    return resume;
-}
-
 static
 Error open_and_hash(int dir_fd, const char* filename, u8* chunk, u32 chunk_len, u64 max_chunks, Hashes* hashes)
 {
@@ -1536,53 +1510,6 @@ fail:
 }
 
 static
-Error cmd_send_chunks(TcpConnection conn, Hashes hashes, u64 index, int file_fd, u32 chunk_len)
-{
-    // here do some "hacks" to avoid alloc and copy of each chunk
-    // basically write the chunk directly to the serialized buffer
-
-    const u32 msg_len = msg_chunk_len(chunk_len);
-    const u32 buf_len = MSG_HEADER_LEN + msg_len;
-    u8* buf_ptr = unc_malloc(buf_len);
-    u8* chunk = buf_ptr + MSG_HEADER_LEN + (msg_len - chunk_len); // write chunk in place
-
-    Error err = NULL;
-
-    for (u64 i = index; i < hashes.len; i += 1) {
-        u32 actual_len = 0;
-        err = file_read(file_fd, i * (u64)chunk_len, chunk, chunk_len, &actual_len);
-        if (err != NULL) {
-            fprintf(stderr, "error: failed to read chunk#%" PRIu64 ": %s\n", i, err);
-            break;
-        }
-
-        XXH64_hash_t h = XXH3_64bits(chunk, actual_len);
-        if (h != hashes.ptr[i]) {
-            fprintf(stderr, "error: chunk#%" PRIu64 " has diff hash: want %" PRIu64 " have %" PRIu64 "\n", i, hashes.ptr[i], h);
-            err = "wrong hash";
-            break;
-        }
-
-        // update lengths since last chunk can be smaller
-        const MsgChunk msg_chunk = {
-            .index = i,
-            .hash = h,
-            .len = actual_len,
-            .data = chunk,
-        };
-        const u32 actual_buf_len = MSG_HEADER_LEN + msg_chunk_len(actual_len);
-
-        err = send_msg_chunk(conn, msg_chunk, buf_ptr, actual_buf_len);
-        if (err != NULL) {
-            fprintf(stderr, "error: send_MsgChunk: %s\n", err);
-            break;
-        }
-    }
-
-    return err;
-}
-
-static
 int parse_port(const char* s)
 {
     char* end = NULL;
@@ -1616,7 +1543,6 @@ int cmd_send(char** args, int args_len)
     int file_fd = -1;
     u64 file_size = 0;
     TcpConnection conn = {.fd = -1};
-    Hashes hashes = hashes_init(10);
 
     // open the file
     {
@@ -1638,20 +1564,6 @@ int cmd_send(char** args, int args_len)
         }
 
         file_size = st.st_size;
-    }
-
-    // hash the file
-    {
-        const i64 t0 = time_now();
-
-        u8* chunk = unc_malloc(chunk_len);
-        Error err = file_hash(file_fd, chunk, chunk_len, NULL, &hashes);
-        if (err != NULL) {
-            fprintf(stderr, "error: hash_file: %s\n", err);
-            goto fail;
-        }
-
-        fprintf(stderr, "perf: hash_file %.6f ms\n", time_delta(t0));
     }
 
     // connect to receiver
@@ -1723,23 +1635,78 @@ int cmd_send(char** args, int args_len)
         }
     }
 
-    u64 index = 0;
-    if (first_mismatch(msg_have.hashes, msg_have.hashes_len, hashes.ptr, num_chunks, &index)) {
-        Error err = send_msg_start(conn, (MsgStart){.index = index});
-        if (err != NULL) {
-            fprintf(stderr, "error: send_msg_start: %s\n", err);
-            goto fail;
+    int started = 0;
+
+    // hash and send
+    {
+        i64 t0 = time_now();
+
+        // here do some "hacks" to avoid alloc and copy of each chunk
+        // basically write the chunk directly to the serialized buffer
+
+        const u32 msg_len = msg_chunk_len(chunk_len);
+        const u32 buf_len = MSG_HEADER_LEN + msg_len;
+        u8* buf_ptr = unc_malloc(buf_len);
+        u8* chunk = buf_ptr + MSG_HEADER_LEN + (msg_len - chunk_len); // write chunk in place
+
+        for (u64 i = 0; i < num_chunks; i += 1) {
+            u32 actual_len = 0;
+            Error err = file_read(file_fd, i * (u64)chunk_len, chunk, chunk_len, &actual_len);
+            if (err != NULL) {
+                fprintf(stderr, "error: file_read: %s\n", err);
+                goto fail;
+            }
+
+            XXH64_hash_t hash = XXH3_64bits(chunk, actual_len);
+
+            if (!started) {
+                if (i < msg_have.hashes_len && hash == msg_have.hashes[i]) {
+                    // do nothing
+                } else {
+                    err = send_msg_start(conn, (MsgStart){.index = i});
+                    if (err != NULL) {
+                        fprintf(stderr, "error: send_msg_start: %s\n", err);
+                        goto fail;
+                    }
+                    started = 1;
+                }
+            }
+
+            if (started) {
+                const MsgChunk msg_chunk = {
+                    .index = i,
+                    .hash = hash,
+                    .len = actual_len,
+                    .data = chunk,
+                };
+                const u32 actual_buf_len = MSG_HEADER_LEN + msg_chunk_len(actual_len);
+
+                err = send_msg_chunk(conn, msg_chunk, buf_ptr, actual_buf_len);
+                if (err != NULL) {
+                    fprintf(stderr, "error: send_MsgChunk: %s\n", err);
+                    goto fail;
+                }
+            }
         }
-        err = cmd_send_chunks(conn, hashes, index, file_fd, chunk_len);
-        if (err != NULL) {
-            fprintf(stderr, "error: cmd_send_chunks: %s\n", err);
-            goto fail;
-        }
-    } else {
-        Error err = send_msg(conn, MSG_KIND_SKIP);
-        if (err != NULL) {
-            fprintf(stderr, "error: send_msg_skip: %s\n", err);
-            goto fail;
+
+        fprintf(stderr, "perf: hash and send %.6f ms\n", time_delta(t0));
+    }
+
+    if (!started) {
+        if (msg_have.hashes_len == num_chunks) {
+            Error err = send_msg(conn, MSG_KIND_SKIP);
+            if (err != NULL) {
+                fprintf(stderr, "error: send_msg_skip: %s\n", err);
+                goto fail;
+            }
+        } else if (msg_have.hashes_len > num_chunks) {
+            Error err = send_msg_start(conn, (MsgStart){.index = num_chunks});
+            if (err != NULL) {
+                fprintf(stderr, "error: send_msg_start: %s\n", err);
+                goto fail;
+            }
+        } else {
+            // covered by the hash+send loop from above
         }
     }
 
