@@ -949,7 +949,7 @@ Error file_write(int fd, u64 offset, const u8* buf, u32 buf_len)
 }
 
 static
-Error file_hash(int fd, u8* chunk, u32 chunk_len, const u64* max_chunks, Hashes* hashes)
+Error file_hash(int fd, u8* chunk, u32 chunk_len, u64 max_chunks, Hashes* hashes)
 {
     Error err = NULL;
 
@@ -969,7 +969,7 @@ Error file_hash(int fd, u8* chunk, u32 chunk_len, const u64* max_chunks, Hashes*
 
         i += 1;
 
-        if (max_chunks != NULL && i == *max_chunks) break;
+        if (i == max_chunks) break;
     }
 
     return err;
@@ -1006,7 +1006,7 @@ Error open_and_hash(int dir_fd, const char* filename, u8* chunk, u32 chunk_len, 
     int fd = openat(dir_fd, filename, O_RDONLY | O_NOFOLLOW);
     if (fd == -1) return error_from_errno(errno);
 
-    Error err = file_hash(fd, chunk, chunk_len, &max_chunks, hashes);
+    Error err = file_hash(fd, chunk, chunk_len, max_chunks, hashes);
     if (err != NULL) {
         fprintf(stderr, "error: hash_file: %s\n", err);
         close(fd);
