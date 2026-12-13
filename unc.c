@@ -112,7 +112,7 @@ void* unc_realloc(void* p, size_t n)
 }
 
 static
-char* unc_strndup(const char* s1, u64 n)
+char* unc_strndup(const char* s1, size_t n)
 {
     char* s2 = strndup(s1, n);
     unc_assert(s2 != NULL);
