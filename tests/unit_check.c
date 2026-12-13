@@ -25,6 +25,7 @@
  *    must rebuild the wanted file exactly.
  */
 #define main unc_main
+int unc_main(int argc, char** argv);   /* -Wmissing-prototypes: the renamed main needs one */
 #include "../unc.c"
 #undef main
 
@@ -189,7 +190,9 @@ static long model_resume(long iters)
     if (tfd < 0) { perror("mkstemp"); exit(2); }
     close(tfd);
 
-    u8 chunkbuf[CL];
+    /* only CL bytes are ever used; the extra room silences a gcc -O3 -Warray-bounds false
+       positive inside the inlined XXH3, which cannot see that len <= CL */
+    u8 chunkbuf[256];
     long violations = 0, n_done = 0, n_resume = 0;
 
     for (long it = 0; it < iters; it++) {

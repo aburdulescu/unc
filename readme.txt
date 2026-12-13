@@ -1,19 +1,26 @@
 Transfer files (resumable, durable, chunked).
 
-unc recv DIRPATH
-unc send RECEIVER_ADDRESS RECEIVER_PORT FILEPATH
+unc recv DIRPATH [PORT]
+unc send ADDRESS [PORT] FILEPATH
+
+PORT defaults to 10224 on both sides.
 
 Build:
 
-debug:
-cc -Wall -Wextra -Wshadow -Werror -Wpedantic -Wformat=2 -Wvla -Wnull-dereference -Wstrict-prototypes -Wmissing-prototypes -Wold-style-definition -Wundef -Wwrite-strings -Wpointer-arith -Wswitch-enum -Wimplicit-fallthrough -Wdouble-promotion -Wfloat-equal -Wconversion -Wformat-signedness -D_POSIX_C_SOURCE=200809L -std=c99 unc.c -o unc -g -fsanitize=undefined,address
+cc -O2 unc.c -o unc
 
-release:
-cc -Wall -Wextra -Wshadow -Werror -Wpedantic -Wformat=2 -Wvla -Wnull-dereference -Wstrict-prototypes -Wmissing-prototypes -Wold-style-definition -Wundef -Wwrite-strings -Wpointer-arith -Wswitch-enum -Wimplicit-fallthrough -Wdouble-promotion -Wfloat-equal -Wconversion -Wformat-signedness -D_POSIX_C_SOURCE=200809L -std=c99 unc.c -o unc -O3 -D_FORTIFY_SOURCE=2 -fstack-protector-strong
+One C99 file with POSIX 2008, no dependencies, no build system needed.
 
-cross-compile:
-zig build
+Cross-compile and develop:
+
+zig build                       all targets, into zig-out/bin
+zig build -Dtarget=linux-arm    one target (-Dtarget=list shows them)
+
+build.zig holds the strict warning flags used for development; the
+tests build with the same flags.
 
 Test:
 
-Test harness in zig, runs receiver and sender, injects faults and verifies behaviour.
+python3 tests/unc_test.py --unit
+
+See tests/README.txt.

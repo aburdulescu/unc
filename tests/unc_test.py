@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end tests for unc.
 
-Builds unc with the readme's debug flags (ASan + UBSan) and runs real
+Builds unc with build.zig's warning flags (debug: ASan + UBSan) and runs real
 receiver/sender pairs on 127.0.0.1:10224, plus a hand-written client that
 speaks the wire format directly so it can send things the real sender never
 would.
@@ -18,6 +18,7 @@ passed. Needs Python 3.8+ and a C compiler; Linux or macOS.
 """
 import argparse
 import ctypes
+import functools
 import os
 import pty
 import re
@@ -33,11 +34,8 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 BUILD = os.path.join(HERE, 'build')
-PORT = 10224                     # hard-coded in unc on both sides
-CHUNK = 512 * 1024               # the sender's chunk_len
-README_FLAGS = ['-Wall', '-Wextra', '-Wshadow', '-Werror', '-pedantic',
-                '-D_POSIX_C_SOURCE=200809L', '-std=c99']
-SANITIZE = ['-g', '-fsanitize=undefined,address']
+PORT = 10224                     # UNC_PORT_DEFAULT; the tests pass it explicitly
+CHUNK = 512 * 1024               # UNC_CHUNK_LEN_DEFAULT, the sender's chunk_len
 
 ENV = dict(os.environ)
 # Leaks are a known finding and LeakSanitizer would turn every run into exit 1.
@@ -65,10 +63,46 @@ def run_cc(args):
         sys.exit('build failed: %s %s\n%s' % (cc, ' '.join(args), r.stderr))
 
 
+@functools.lru_cache(maxsize=None)
+def dev_flags():
+    """The strict compiler flags from build.zig's c_flags list, so the tests build
+    unc exactly as development does. Warning flags the local compiler does not
+    know are dropped with a note (an older Apple clang lacks -Wformat-signedness)."""
+    path = os.path.join(ROOT, 'build.zig')
+    try:
+        text = open(path).read()
+    except OSError as e:
+        sys.exit('cannot read %s: %s' % (path, e))
+    m = re.search(r'const\s+c_flags\s*=\s*\[_\]\[\]const u8\s*\{(.*?)\};', text, re.S)
+    if not m:
+        sys.exit('%s: no "const c_flags = [_][]const u8{ ... };" list' % path)
+    flags = re.findall(r'"([^"]*)"', m.group(1))
+    cc = os.environ.get('CC', 'cc')
+    kept = []
+    for f in flags:
+        if f.startswith('-W') and f != '-Werror':
+            probe = subprocess.run([cc, '-Werror', f, '-x', 'c', '-c', '-o', os.devnull, '-'],
+                                   input='int unc_probe;\n', capture_output=True, text=True)
+            if probe.returncode != 0:
+                print('note: %s does not know %s; building without it' % (cc, f))
+                continue
+        kept.append(f)
+    return tuple(kept)
+
+
+def build_flags(sanitize):
+    """debug: build.zig's flags, no optimisation (so no _FORTIFY_SOURCE, which
+    needs it), plus sanitizers. release: build.zig's flags plus -O3."""
+    flags = list(dev_flags())
+    if sanitize:
+        return [f for f in flags if not f.startswith('-D_FORTIFY_SOURCE')] + ['-g', '-fsanitize=undefined,address']
+    return flags + ['-O3']
+
+
 def build(sanitize):
     os.makedirs(BUILD, exist_ok=True)
     out = os.path.join(BUILD, 'unc')
-    run_cc(README_FLAGS + [os.path.join(ROOT, 'unc.c'), '-o', out] + (SANITIZE if sanitize else ['-O2']))
+    run_cc([os.path.join(ROOT, 'unc.c'), '-o', out] + build_flags(sanitize))
     return out
 
 
@@ -1135,7 +1169,7 @@ def listening_line_reaches_a_pipe(t):
 
 def run_unit(sanitize):
     out = os.path.join(BUILD, 'unit_check')
-    run_cc(README_FLAGS + [os.path.join(HERE, 'unit_check.c'), '-o', out] + (SANITIZE if sanitize else ['-O2']))
+    run_cc([os.path.join(HERE, 'unit_check.c'), '-o', out] + build_flags(sanitize))
     print('-- unit_check (parsers, names, resume model)')
     r = subprocess.run([out], env=ENV)
     return r.returncode == 0
@@ -1147,7 +1181,7 @@ def main():
     ap.add_argument('-k', default='', help='only run tests whose name contains this')
     ap.add_argument('--unc', help='binary to test (default: build tests/build/unc)')
     ap.add_argument('--no-build', action='store_true', help='with --unc: do not build unc')
-    ap.add_argument('--no-sanitize', action='store_true', help='build without ASan/UBSan')
+    ap.add_argument('--no-sanitize', action='store_true', help="build with -O3 and no sanitizers instead of the debug build")
     ap.add_argument('--unit', action='store_true', help='also build and run unit_check.c')
     ap.add_argument('--keep', action='store_true', help='keep the temp directories')
     a = ap.parse_args()

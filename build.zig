@@ -58,7 +58,6 @@ const c_flags = [_][]const u8{
     "-Wformat-signedness",
     "-D_FORTIFY_SOURCE=2",
     "-fstack-protector-strong",
-    "-D_POSIX_C_SOURCE=200809L",
     "-std=c99",
 };
 

@@ -20,6 +20,12 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+// POSIX 2008 interfaces (strndup, openat, pread, ...): defined here so a plain
+// "cc unc.c" builds even in strict C99 mode, without any -D on the command line
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 // large file support
 #define _LARGEFILE64_SOURCE 1
 // force file offsets to 64 bits
