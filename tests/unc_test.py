@@ -96,13 +96,14 @@ class Receiver:
     """unc recv DIR, started and waited for. stdout goes to a pty so the
     'listening on' line is seen even while stdout is block-buffered."""
 
-    def __init__(self, tc, dst):
+    def __init__(self, tc, dst, port=None):
         self.tc = tc
         self.errpath = tc.path('recv-%d.err' % tc.next_id())
         for attempt in range(25):
             self.errf = open(self.errpath, 'w+')
             master, slave = pty.openpty()
-            self.p = subprocess.Popen([UNC, 'recv', dst], stdin=subprocess.DEVNULL,
+            argv = [UNC, 'recv', dst] + ([str(port)] if port is not None else [])
+            self.p = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
                                       stdout=slave, stderr=self.errf, env=ENV)
             os.close(slave)
             self.master = master
@@ -851,12 +852,44 @@ def send_to_hostname(t):
 @test('sender')
 def send_usage_errors(t):
     p = t.write_src('u.bin', rand(10))
-    for argv in ([], [p], ['127.0.0.1', p]):
+    for argv in ([], [p], ['127.0.0.1', str(PORT), p, 'extra']):
         rc, err, _ = send(None, timeout=5, argv=argv)
         if rc == 0 or rc == 'timeout':
             raise Fail('unc send %r: rc=%s' % (argv, rc))
         if 'usage' not in err:
             raise Fail('unc send %r printed no usage line: %r' % (argv, err.strip()[-200:]))
+
+
+@test('cli', 'qol-port')
+def default_and_custom_ports(t):
+    # recv DIRPATH [PORT] and send ADDRESS [PORT] FILEPATH: PORT defaults to 10224
+    data = rand(5000)
+    p = t.write_src('dp.bin', data)
+    with Receiver(t, t.dst) as r:                      # default port
+        rc, err, _ = send(None, argv=['127.0.0.1', p])  # no PORT
+        r.finish()
+    if rc != 0:
+        raise Fail('send without PORT to a default receiver failed: %r' % err.strip()[-200:])
+    other = PORT + 1
+    q = t.write_src('cp.bin', data)
+    with Receiver(t, t.dst, port=other) as r:
+        rc, err, _ = send(q, port=other)
+        r.finish()
+    if rc != 0:
+        raise Fail('send to a receiver on port %d failed: %r' % (other, err.strip()[-200:]))
+    for name in ('dp.bin', 'cp.bin'):
+        with open(os.path.join(t.dst, name), 'rb') as f:
+            if f.read() != data:
+                raise Fail('%s arrived different' % name)
+
+
+@test('cli', 'qol-port')
+def recv_rejects_bad_port(t):
+    for port in ('0', '65536', 'abc'):
+        r = subprocess.run([UNC, 'recv', t.dst, port], stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, errors='replace', timeout=5, env=ENV)
+        if r.returncode == 0 or 'port' not in r.stderr.lower():
+            raise Fail('unc recv DIR %r: rc=%d %r' % (port, r.returncode, r.stderr.strip()[-200:]))
 
 
 @test('sender', 'port-arg')

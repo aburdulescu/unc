@@ -67,11 +67,11 @@ typedef int64_t  i64;
 #define unc_static_assert(cond) typedef char UNC_CAT(unc_static_assert_, __LINE__)[(cond) ? 1 : -1]
 
 enum {
-    UNC_PATH_MAX = 4096,
     UNC_NAME_MAX = 255,
     UNC_PART_SUFFIX_LEN = 5, // ".part"
 
     UNC_PROTOCOL_VERSION = 1,
+    UNC_PORT_DEFAULT = 10224,
     UNC_MSG_LEN_MAX = 32 * 1024 * 1024,
     UNC_TCP_WAIT_TIMEOUT_MS = 60000,
     UNC_TCP_CONNECT_TIMEOUT_MS = 5000,
@@ -270,11 +270,15 @@ Error tcp_dial(TcpConnection* self, const char* address, int port, int timeout_m
         }
 
         if (cr < 0) { // EINPROGRESS: wait for completion
+            // one deadline: a signal (EINTR) must not restart the full timeout
             struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+            const i64 deadline = time_now() + (i64)timeout_ms * 1000000;
             int pr;
             do {
+                const i64 left_ns = deadline - time_now();
+                if (left_ns <= 0) { pr = 0; break; }
                 pfd.revents = 0;
-                pr = poll(&pfd, 1, timeout_ms);
+                pr = poll(&pfd, 1, (int)((left_ns + 999999) / 1000000));
             } while (pr < 0 && errno == EINTR);
 
             if (pr < 0) {
@@ -897,6 +901,8 @@ Error send_msg_have(TcpConnection conn, MsgHave msg)
     return tcp_send_all(conn.fd, buf_ptr, buf_len);
 }
 
+// want == MSG_KIND_UNKNOWN accepts any kind (the caller switches on header->msg_kind);
+// an ERROR from the peer is always turned into an error
 static
 Error recv_header(TcpConnection conn, MsgKind want, MsgHeader* header)
 {
@@ -925,7 +931,7 @@ Error recv_header(TcpConnection conn, MsgKind want, MsgHeader* header)
         return unc_strdup(text);
     }
 
-    if (h.msg_kind != want) return "unexpected message";
+    if (want != MSG_KIND_UNKNOWN && h.msg_kind != want) return "unexpected message";
 
     if (header != NULL) *header = h;
 
@@ -1149,14 +1155,22 @@ int parse_port(const char* s)
 static
 int cmd_recv(char** args, int args_len)
 {
-    if (args_len < 1) {
-        fprintf(stderr, "usage: unc recv DIRPATH\n");
+    // unc recv DIRPATH [PORT]
+    if (args_len != 1 && args_len != 2) {
+        fprintf(stderr, "usage: unc recv DIRPATH [PORT]\n");
         return 1;
     }
     const char* files_dir = args[0];
 
     const char* address = "0.0.0.0";
-    const int port = 10224;
+    int port = UNC_PORT_DEFAULT;
+    if (args_len == 2) {
+        port = parse_port(args[1]);
+        if (port == -1) {
+            fprintf(stderr, "error: invalid port\n");
+            return 1;
+        }
+    }
 
     int fd_dir = -1;
     int fd_file = -1;
@@ -1302,7 +1316,7 @@ int cmd_recv(char** args, int args_len)
 
         const char* filename_full = msg_file.name;
 
-        char filename_part[UNC_PATH_MAX];
+        char filename_part[UNC_NAME_MAX + 1]; // name (at most 250) + ".part" + NUL
         {
             int n = snprintf(filename_part, sizeof(filename_part), "%s.part", filename_full);
             if (n < 0 || (size_t)n >= sizeof(filename_part)) {
@@ -1390,19 +1404,10 @@ int cmd_recv(char** args, int args_len)
 
         // recv SKIP or START
         {
-            u8 header_buf_ptr[MSG_HEADER_LEN];
-            Buffer header_buf = { .len = sizeof(header_buf_ptr), .ptr = header_buf_ptr };
-
-            err = tcp_recv_all(conn.fd, header_buf.ptr, header_buf.len);
-            if (err != NULL) {
-                fprintf(stderr, "error: tcp_recv_all: %s\n", err);
-                goto fail;
-            }
-
             MsgHeader header = {0};
-            err = msg_header_deserialize(&header, header_buf);
+            err = recv_header(conn, MSG_KIND_UNKNOWN, &header);
             if (err != NULL) {
-                fprintf(stderr, "error: msg_header_deserialize: %s\n", err);
+                fprintf(stderr, "error: recv(start or skip): %s\n", err);
                 goto fail;
             }
 
@@ -1678,17 +1683,21 @@ fail:
 static
 int cmd_send(char** args, int args_len)
 {
-    if (args_len < 3) {
-        fprintf(stderr, "usage: unc send ADDRESS PORT FILEPATH\n");
+    // unc send ADDRESS [PORT] FILEPATH: the number of arguments says whether PORT is there
+    if (args_len != 2 && args_len != 3) {
+        fprintf(stderr, "usage: unc send ADDRESS [PORT] FILEPATH\n");
         return 1;
     }
     const char* receiver_address = args[0];
-    const int receiver_port = parse_port(args[1]);
-    if (receiver_port == -1) {
-        fprintf(stderr, "error: invalid port\n");
-        return 1;
+    int receiver_port = UNC_PORT_DEFAULT;
+    if (args_len == 3) {
+        receiver_port = parse_port(args[1]);
+        if (receiver_port == -1) {
+            fprintf(stderr, "error: invalid port\n");
+            return 1;
+        }
     }
-    const char* filepath = args[2];
+    const char* filepath = args[args_len - 1];
 
     // TODO: if path is dir, list and transfer all, maybe enable only when a flag is given (like -dir)
     const u32 num_files = 1;
@@ -1913,23 +1922,36 @@ fail:
     return 1;
 }
 
+static
+void print_usage(FILE* out)
+{
+    fprintf(out,
+            "usage:\n"
+            "  unc recv DIRPATH [PORT]             receive one file into DIRPATH\n"
+            "  unc send ADDRESS [PORT] FILEPATH    send FILEPATH to the receiver at ADDRESS\n"
+            "  unc -h | --help                     show this help\n"
+            "PORT defaults to %d on both sides.\n", UNC_PORT_DEFAULT);
+}
+
 int main(int argc, char** argv)
 {
     const int args_len = argc - 1;
     char** args = argv + 1;
 
     if (args_len < 1) {
-        fprintf(stderr, "error: need subcommand\n");
+        print_usage(stderr);
         return 1;
     }
 
     const char* cmd = args[0];
-    if (strcmp(cmd, "recv") == 0) return cmd_recv(args + 1, args_len - 1);
-    else if (strcmp(cmd, "send") == 0) return cmd_send(args + 1, args_len - 1);
-    else {
-        fprintf(stderr, "error: unknown subcommand '%s'\n", cmd);
-        return 1;
+    if (strcmp(cmd, "-h") == 0 || strcmp(cmd, "--help") == 0) {
+        print_usage(stdout);
+        return 0;
     }
+    if (strcmp(cmd, "recv") == 0) return cmd_recv(args + 1, args_len - 1);
+    if (strcmp(cmd, "send") == 0) return cmd_send(args + 1, args_len - 1);
 
-    return 0;
+    fprintf(stderr, "error: unknown subcommand '%s'\n", cmd);
+    print_usage(stderr);
+    return 1;
 }
