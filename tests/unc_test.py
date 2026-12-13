@@ -48,7 +48,7 @@ UNC = None
 xxh3 = None
 
 # wire format: u8 type + u32 length, little endian
-HANDSHAKE, FILE, CHUNKMSG, DONE, HAVE, SKIP, START = 1, 2, 3, 4, 5, 6, 7
+HANDSHAKE, FILE, CHUNKMSG, DONE, HAVE, SKIP, START, ERROR = 1, 2, 3, 4, 5, 6, 7, 8
 
 
 class Fail(Exception):
@@ -259,6 +259,26 @@ class Client:
                     return None
                 got += len(c)
             return t
+        except OSError:
+            return None
+
+    def frame(self):
+        """next (type, payload) from the receiver, or None if it closed"""
+        try:
+            h = b''
+            while len(h) < 5:
+                c = self.s.recv(5 - len(h))
+                if not c:
+                    return None
+                h += c
+            t, n = struct.unpack('<BI', h)
+            p = b''
+            while len(p) < n:
+                c = self.s.recv(n - len(p))
+                if not c:
+                    return None
+                p += c
+            return t, p
         except OSError:
             return None
 
@@ -706,7 +726,7 @@ def size_above_int64_max(t):
         got = c.reply()
         c.close()
         rc, _ = r.finish()
-    if got is not None:
+    if got is not None and got != ERROR:
         raise Fail('receiver answered FILE (message kind %d) instead of refusing the size' % got)
     expect_rejected(t, rc, 'neg.bin')
 
@@ -722,9 +742,30 @@ def file_whose_have_cannot_fit(t):
         got = c.reply()
         c.close()
         rc, _ = r.finish()
-    if got is not None:
+    if got is not None and got != ERROR:
         raise Fail('receiver answered FILE (message kind %d) although its HAVE could not fit' % got)
     expect_rejected(t, rc, 'tiny_chunks.bin')
+
+
+@test('hostile', 'error-msg')
+def refusal_carries_the_reason(t):
+    # a 251-character name is refused; the receiver must say so in an ERROR frame
+    with Receiver(t, t.dst) as r:
+        c = Client()
+        c.send(m_handshake(), m_file(10, CHUNK, b'n' * 251))
+        f = c.frame()
+        c.close()
+        r.finish()
+    if f is None:
+        raise Fail('receiver closed without an ERROR frame')
+    k, payload = f
+    if k != ERROR:
+        raise Fail('expected ERROR (8), got message kind %d' % k)
+    if len(payload) < 4 or struct.unpack('<I', payload[:4])[0] != len(payload) - 4:
+        raise Fail('ERROR payload is not u32 len + text: %r' % payload[:40])
+    text = payload[4:].decode(errors='replace')
+    if '250' not in text and 'long' not in text:
+        raise Fail('ERROR text does not say what was wrong: %r' % text)
 
 
 @test('hostile')
@@ -948,6 +989,83 @@ def file_too_large_refused_before_dial(t):
         raise Fail('rc=%s' % rc)
     if 'tcp_dial' in err or 'refused' in err.lower():
         raise Fail('sender tried to connect instead of refusing the size: %r' % err.strip().splitlines()[-1])
+
+
+def fake_receiver_error(t, payload, declared_len=None):
+    """Accept the real sender, read HANDSHAKE and FILE, answer with an ERROR frame
+    carrying `payload` (declared length `declared_len`, default len(payload)).
+    Returns (sender rc, sender stderr)."""
+    p = t.write_src('fe.bin', rand(1000))
+    ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    ls.bind(('0.0.0.0', PORT))
+    ls.listen(1)
+    sp = subprocess.Popen([UNC, 'send', '127.0.0.1', str(PORT), p], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=ENV)
+    try:
+        ls.settimeout(10)
+        c, _ = ls.accept()
+        ls.close()
+        c.settimeout(10)
+        recv_frame(c)                                # HANDSHAKE
+        recv_frame(c)                                # FILE
+        n = len(payload) if declared_len is None else declared_len
+        try:
+            c.sendall(hdr(ERROR, n) + payload)
+        except OSError:
+            pass
+        time.sleep(0.2)
+        c.close()
+    finally:
+        try:
+            sp.wait(15)
+        except subprocess.TimeoutExpired:
+            sp.kill()
+            sp.wait()
+        err = sp.stderr.read().decode(errors='replace')
+    return sp.returncode, err
+
+
+@test('sender', 'error-msg')
+def prints_the_receivers_reason(t):
+    text = b'disk is full'
+    rc, err = fake_receiver_error(t, struct.pack('<I', len(text)) + text)
+    if rc == 0:
+        raise Fail('sender exited 0 after an ERROR')
+    if 'disk is full' not in err:
+        raise Fail('sender did not print the reason: %r' % err.strip()[-200:])
+
+
+@test('sender', 'error-msg')
+def error_frame_longer_than_its_buffer(t):
+    # A hostile receiver declares a 64 KiB ERROR. The sender's buffer is 204 bytes:
+    # it must refuse the length, not read 64 KiB into the stack.
+    text = b'x' * 65536
+    rc, err = fake_receiver_error(t, struct.pack('<I', len(text)) + text)
+    if 'AddressSanitizer' in err or (isinstance(rc, int) and rc < 0):
+        raise Fail('sender crashed: %s' % (err.strip().splitlines() or ['rc=%s' % rc])[0][:200])
+    if rc == 0:
+        raise Fail('sender exited 0')
+
+
+@test('sender', 'error-msg')
+def error_text_length_lies(t):
+    # declared frame is 10 bytes, but the text length inside claims 200: the sender
+    # must not read past the 6 text bytes it actually received
+    rc, err = fake_receiver_error(t, struct.pack('<I', 200) + b'abcdef')
+    if 'AddressSanitizer' in err or (isinstance(rc, int) and rc < 0):
+        raise Fail('sender crashed: %s' % (err.strip().splitlines() or ['rc=%s' % rc])[0][:200])
+    if rc == 0:
+        raise Fail('sender exited 0')
+
+
+@test('sender', 'error-msg')
+def error_text_cannot_drive_the_terminal(t):
+    # the text comes from the network: escape sequences must not reach the terminal raw
+    text = b'\x1b[2J\x1b[31mgotcha'
+    rc, err = fake_receiver_error(t, struct.pack('<I', len(text)) + text)
+    if '\x1b' in err:
+        raise Fail('sender printed a raw escape sequence from the receiver: %r' % err.strip()[-120:])
 
 
 @test('sender', 'hash-before-dial')

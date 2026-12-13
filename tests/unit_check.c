@@ -1,7 +1,7 @@
 /* unit_check.c - in-process checks of unc's parsers and resume decision.
  *
  * Includes ../unc.c directly (with main renamed), so it calls the real static
- * functions: msg_file_deserialize & co, filename_validate and open_and_hash.
+ * functions: msg_file_deserialize & co (MsgError included), filename_validate and open_and_hash.
  * The sender's skip-or-start decision is inline in cmd_send now, so the resume
  * model uses its own copy of the rule (spec_decision); the end-to-end tests in
  * unc_test.py check the real sender.
@@ -133,6 +133,15 @@ static void fuzz_parsers(long iters)
         { MsgHandshake m = {0}; if (msg_handshake_deserialize(&m, (Buffer){ .ptr = h, .len = n }) == NULL) assert(n == 8); }
         { MsgStart m = {0};     if (msg_start_deserialize(&m, (Buffer){ .ptr = h, .len = n }) == NULL) assert(n >= 8); }
         { MsgHeader m = {0};    if (msg_header_deserialize(&m, (Buffer){ .ptr = h, .len = n }) == NULL) assert(n == 5); }
+        {
+            /* ERROR: u32 text_len + text, capped, NUL-terminated, no control bytes left */
+            MsgError m = {0};
+            if (msg_error_deserialize(&m, (Buffer){ .ptr = h, .len = n }) == NULL) {
+                assert(m.text_len <= UNC_ERROR_TEXT_MAX && 4 + m.text_len == n);
+                assert(m.text[m.text_len] == '\0');
+                for (u32 i = 0; i < m.text_len; i++) assert((u8)m.text[i] >= 0x20 && (u8)m.text[i] != 0x7f);
+            }
+        }
         {
             MsgChunk m = {0};
             if (msg_chunk_deserialize(&m, (Buffer){ .ptr = h, .len = n }) == NULL) {

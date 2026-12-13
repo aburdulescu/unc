@@ -76,6 +76,7 @@ enum {
     UNC_TCP_WAIT_TIMEOUT_MS = 60000,
     UNC_TCP_CONNECT_TIMEOUT_MS = 5000,
     UNC_CHUNK_LEN_MAX = 16 * 1024 * 1024,
+    UNC_ERROR_TEXT_MAX = 200,
 };
 
 unc_static_assert(sizeof(off_t) == 8);
@@ -558,6 +559,7 @@ typedef enum MsgKind {
     MSG_KIND_HAVE,
     MSG_KIND_SKIP,
     MSG_KIND_START,
+    MSG_KIND_ERROR,
 } MsgKind;
 
 typedef struct MsgHeader {
@@ -566,8 +568,8 @@ typedef struct MsgHeader {
 } MsgHeader;
 
 typedef struct MsgError {
-    u32 error_len;
-    char* error;
+    u32 text_len;
+    char* text;
 } MsgError;
 
 typedef struct MsgHandshake {
@@ -708,6 +710,36 @@ Error msg_start_deserialize(MsgStart* self, Buffer b)
 }
 
 static
+u32 msg_error_len(u32 text_len)
+{
+    return sizeof(u32) + text_len;
+}
+
+static
+void msg_error_serialize(MsgError self, Buffer* b)
+{
+    buffer_u32_put(b, self.text_len);
+    buffer_put(b, (const u8*)self.text, self.text_len);
+}
+
+// the text comes from the network: cap it, and replace control bytes so it can't
+// drive the terminal it is printed on
+static
+Error msg_error_deserialize(MsgError* self, Buffer b)
+{
+    self->text_len = buffer_u32_get(&b);
+    if (self->text_len > UNC_ERROR_TEXT_MAX) return "error text too long";
+    self->text = unc_malloc(self->text_len + 1);
+    buffer_get_cpy(&b, (u8*)self->text, self->text_len);
+    for (u32 i = 0; i < self->text_len; i += 1) {
+        const u8 c = (u8)self->text[i];
+        if (c < 0x20 || c == 0x7f) self->text[i] = '?';
+    }
+    self->text[self->text_len] = '\0';
+    return buffer_done(b);
+}
+
+static
 u32 msg_chunk_len(u32 len)
 {
     return sizeof(u64) + sizeof(u64) + sizeof(u32) + sizeof(u8) * len;
@@ -747,6 +779,29 @@ Error send_msg(TcpConnection conn, MsgKind msg)
         if (buf.err != NULL) return buf.err;
     }
     return tcp_send_all(conn.fd, buf_ptr, buf_len);
+}
+
+// from receiver, on failure; best effort: the connection may already be gone
+static
+void send_err(TcpConnection conn, Error err)
+{
+    if (conn.fd == -1) return;
+    if (err == NULL) err = "receiver error";
+
+    size_t n = strlen(err);
+    if (n > UNC_ERROR_TEXT_MAX) n = UNC_ERROR_TEXT_MAX;
+
+    const MsgError msg = { .text_len = (u32)n, .text = (char*)err };
+    const u32 msg_len = msg_error_len(msg.text_len);
+    u8 buf_ptr[MSG_HEADER_LEN + sizeof(u32) + UNC_ERROR_TEXT_MAX];
+    const u32 buf_len = MSG_HEADER_LEN + msg_len;
+
+    Buffer buf = { .ptr = buf_ptr, .len = buf_len };
+    msg_header_serialize((MsgHeader){ .msg_kind = MSG_KIND_ERROR, .msg_len = msg_len }, &buf);
+    msg_error_serialize(msg, &buf);
+    if (buf.err != NULL) return;
+
+    (void)tcp_send_all(conn.fd, buf_ptr, buf_len);
 }
 
 static
@@ -846,6 +901,23 @@ Error recv_header(TcpConnection conn, MsgKind want, MsgHeader* header)
     MsgHeader h = {0};
     err = msg_header_deserialize(&h, (Buffer){ .ptr = header_buf, .len = sizeof(header_buf) });
     if (err) return err;
+
+    // the peer refused: its reason becomes our error
+    if (h.msg_kind == MSG_KIND_ERROR) {
+        u8 buf[sizeof(u32) + UNC_ERROR_TEXT_MAX];
+        if (h.msg_len < sizeof(u32) || h.msg_len > sizeof(buf)) return "bad error message from peer";
+
+        err = tcp_recv_all(conn.fd, buf, h.msg_len);
+        if (err) return err;
+
+        MsgError msg = {0};
+        err = msg_error_deserialize(&msg, (Buffer){ .ptr = buf, .len = h.msg_len });
+        if (err) return "bad error message from peer";
+
+        char text[64 + UNC_ERROR_TEXT_MAX];
+        snprintf(text, sizeof(text), "refused by peer: %s", msg.text);
+        return unc_strdup(text);
+    }
 
     if (h.msg_kind != want) return "unexpected message";
 
@@ -1082,8 +1154,11 @@ int cmd_recv(char** args, int args_len)
 
     int fd_dir = -1;
     int fd_file = -1;
-    TcpListener listener = {.fd = -1};
+
     TcpConnection conn = {.fd = -1};
+    IpString conn_addr = {0};
+
+    // === INIT BEGIN ===
 
     fd_dir = open(files_dir, O_RDONLY | O_DIRECTORY);
     if (fd_dir == -1) {
@@ -1096,33 +1171,47 @@ int cmd_recv(char** args, int args_len)
         struct stat st = {0};
         if (fstat(fd_dir, &st) == -1) {
             fprintf(stderr, "error: stat(DIRPATH): %s\n", strerror(errno));
-            goto fail;
+            close(fd_dir);
+            return 1;
         }
         if (!S_ISDIR(st.st_mode)) {
             fprintf(stderr, "error: DIRPATH is not a directory\n");
-            goto fail;
+            close(fd_dir);
+            return 1;
         }
     }
 
-    Error err = tcp_listen(&listener, address, port);
-    if (err != NULL) {
-        fprintf(stderr, "error: tcp_listen: %s\n", err);
-        goto fail;
+    // wait for connection
+    {
+        TcpListener listener = {.fd = -1};
+
+        Error err = tcp_listen(&listener, address, port);
+        if (err != NULL) {
+            fprintf(stderr, "error: tcp_listen: %s\n", err);
+            close(fd_dir);
+            return 1;
+        }
+
+        fprintf(stderr, "listening on %s:%d\n", address, port);
+
+        err = tcp_accept(listener, &conn, &conn_addr);
+        if (err != NULL) {
+            fprintf(stderr, "error: tcp_accept: %s\n", err);
+            close(listener.fd);
+            close(fd_dir);
+            return 1;
+        }
+        close(listener.fd);
     }
 
-    fprintf(stderr, "listening on %s:%d\n", address, port);
+    // === INIT END ===
 
-    IpString conn_addr = {0};
-    err = tcp_accept(listener, &conn, &conn_addr);
-    if (err != NULL) {
-        fprintf(stderr, "error: tcp_accept: %s\n", err);
-        goto fail;
-    }
-    close(listener.fd);
+    Error err = NULL;
 
     err = tcp_set_nonblocking(conn.fd);
     if (err != NULL) {
         fprintf(stderr, "error: tcp_set_nonblocking: %s\n", err);
+        err = "failed to setup socket";
         goto fail;
     }
 
@@ -1146,17 +1235,20 @@ int cmd_recv(char** args, int args_len)
         }
 
         if (msg.version != UNC_PROTOCOL_VERSION) {
-            fprintf(stderr, "error: unexpected protocol version: want %d\n", UNC_PROTOCOL_VERSION);
+            err = "unexpected protocol version";
+            fprintf(stderr, "error: %s: have %" PRIu32 ", want %d\n", err, msg.version, UNC_PROTOCOL_VERSION);
             goto fail;
         }
 
         if (msg.num_files == 0) {
-            fprintf(stderr, "error: num_files cannot be zero\n");
+            err = "num_files cannot be zero";
+            fprintf(stderr, "error: %s\n", err);
             goto fail;
         }
 
         // TODO: remove when multi-file support is added
         if (msg.num_files != 1) {
+            err = "multi-file not supported";
             fprintf(stderr, "error: cannot handle more than one file, got num_files=%" PRIu32 "\n", msg.num_files);
             goto fail;
         }
@@ -1188,7 +1280,8 @@ int cmd_recv(char** args, int args_len)
         {
             const u64 msg_len = msg_have_len(num_chunks + 1);
             if (msg_len > UNC_MSG_LEN_MAX) {
-                fprintf(stderr, "error: file too big and cannot be tranferred\n");
+                err = "file too big and cannot be tranferred";
+                fprintf(stderr, "error: %s\n", err);
                 goto fail;
             }
         }
@@ -1207,7 +1300,8 @@ int cmd_recv(char** args, int args_len)
         {
             int n = snprintf(filename_part, sizeof(filename_part), "%s.part", filename_full);
             if (n < 0 || (size_t)n >= sizeof(filename_part)) {
-                fprintf(stderr, "error: filename_part too long\n");
+                err = "filename_part too long";
+                fprintf(stderr, "error: %s\n", err);
                 goto fail;
             }
         }
@@ -1228,7 +1322,8 @@ int cmd_recv(char** args, int args_len)
         struct stat st = {0};
         if (fstatat(fd_dir, filename_part, &st, AT_SYMLINK_NOFOLLOW) == -1) {
             if (errno != ENOENT) {
-                fprintf(stderr, "error: stat(part): %s\n", strerror(errno));
+                err = "failed to stat partial file";
+                fprintf(stderr, "error: stat(part): %s\n", error_from_errno(errno));
                 goto fail;
             }
 
@@ -1237,6 +1332,7 @@ int cmd_recv(char** args, int args_len)
             // check for full
             if (fstatat(fd_dir, msg_file.name, &st, AT_SYMLINK_NOFOLLOW) == -1) {
                 if (errno != ENOENT) {
+                    err = "failed to stat file";
                     fprintf(stderr, "error: stat(full): %s\n", strerror(errno));
                     goto fail;
                 }
@@ -1247,6 +1343,7 @@ int cmd_recv(char** args, int args_len)
             } else {
                 // full exists
                 if (!S_ISREG(st.st_mode)) {
+                    err = "file exists and is not a regular file";
                     fprintf(stderr, "error: %s exists and is not a regular file\n", filename_full);
                     goto fail;
                 }
@@ -1260,6 +1357,7 @@ int cmd_recv(char** args, int args_len)
         } else {
             // part exists
             if (!S_ISREG(st.st_mode)) {
+                err = "file exists and is not a regular file";
                 fprintf(stderr, "error: %s exists and is not a regular file\n", filename_part);
                 goto fail;
             }
@@ -1274,7 +1372,7 @@ int cmd_recv(char** args, int args_len)
         // send HAVE
         err = send_msg_have(conn, (MsgHave){.hashes_len = hashes.len, .hashes = hashes.ptr});
         if (err != NULL) {
-            fprintf(stderr, "error: send_MsgHave: %s\n", err);
+            fprintf(stderr, "error: send_msg_have: %s\n", err);
             goto fail;
         }
 
@@ -1297,7 +1395,8 @@ int cmd_recv(char** args, int args_len)
             }
 
             if (header.msg_len > UNC_MSG_LEN_MAX)  {
-                fprintf(stderr, "error: msg too big\n");
+                err = "msg too big";
+                fprintf(stderr, "error: %s\n", err);
                 goto fail;
             }
 
@@ -1310,7 +1409,7 @@ int cmd_recv(char** args, int args_len)
                 case CANDIDATE_KIND_FULL:  {
                     err = send_msg(conn, MSG_KIND_DONE);
                     if (err != NULL) {
-                        fprintf(stderr, "error: send_MsgDone: %s\n", err);
+                        fprintf(stderr, "error: send_msg_done: %s\n", err);
                         goto fail;
                     }
                 } break;
@@ -1319,6 +1418,7 @@ int cmd_recv(char** args, int args_len)
                     // part exists and matches -> rename to full
                     int fd = openat(fd_dir, filename_part, O_WRONLY | O_NOFOLLOW);
                     if (fd == -1) {
+                        err = "failed to open partial file";
                         fprintf(stderr, "error: open(part): %s\n", strerror(errno));
                         goto fail;
                     }
@@ -1328,20 +1428,22 @@ int cmd_recv(char** args, int args_len)
 
                     err = send_msg(conn, MSG_KIND_DONE);
                     if (err != NULL) {
-                        fprintf(stderr, "error: send_MsgDone: %s\n", err);
+                        fprintf(stderr, "error: send_msg_done: %s\n", err);
                         goto fail;
                     }
                 } break;
 
                 case CANDIDATE_KIND_NONE: {
                     if (num_chunks != 0) {
-                        fprintf(stderr, "error: no candidate and received skip\n");
+                        err = "no candidate and received skip";
+                        fprintf(stderr, "error: %s\n", err);
                         goto fail;
                     }
 
                     // create empty file
                     int fd = openat(fd_dir, filename_part, O_WRONLY | O_CREAT | O_NOFOLLOW, S_IRUSR | S_IWUSR);
                     if (fd == -1) {
+                        err = "failed to create file";
                         fprintf(stderr, "error: open: %s\n", strerror(errno));
                         goto fail;
                     }
@@ -1351,7 +1453,7 @@ int cmd_recv(char** args, int args_len)
 
                     err = send_msg(conn, MSG_KIND_DONE);
                     if (err != NULL) {
-                        fprintf(stderr, "error: send_MsgDone: %s\n", err);
+                        fprintf(stderr, "error: send_msg_done: %s\n", err);
                         goto fail;
                     }
                 } break;
@@ -1376,10 +1478,12 @@ int cmd_recv(char** args, int args_len)
                 }
 
                 if (msg_start.index > hashes.len) {
+                    err = "invalid index, bigger than hashes";
                     fprintf(stderr, "error: index %" PRIu64 " is bigger than hashes len %" PRIu32 "\n", msg_start.index, hashes.len);
                     goto fail;
                 }
                 if (msg_start.index > num_chunks) {
+                    err = "invalid index, bigger than num chunks";
                     fprintf(stderr, "error: index %" PRIu64 " is bigger than max chunks %" PRIu64 "\n", msg_start.index, num_chunks);
                     goto fail;
                 }
@@ -1390,11 +1494,13 @@ int cmd_recv(char** args, int args_len)
                     // copy to part
                     int fd_src = openat(fd_dir, filename_full, O_RDONLY | O_NOFOLLOW);
                     if (fd_src == -1) {
+                        err = "failed to open src file";
                         fprintf(stderr, "error: open: %s\n", error_from_errno(errno));
                         goto fail;
                     }
                     int fd_dst = openat(fd_dir, filename_part, O_WRONLY | O_CREAT | O_NOFOLLOW, S_IRUSR | S_IWUSR);
                     if (fd_dst == -1) {
+                        err = "failed to open dst file";
                         fprintf(stderr, "error: open: %s\n", error_from_errno(errno));
                         close(fd_src);
                         goto fail;
@@ -1427,6 +1533,7 @@ int cmd_recv(char** args, int args_len)
                     if (msg_start.index != 0) {
                         err = "unexpected index";
                         fprintf(stderr, "error: unexpected index: must be 0 when no file exists, have %" PRIu64 "\n", msg_start.index);
+                        goto fail;
                     }
                 } break;
 
@@ -1436,6 +1543,7 @@ int cmd_recv(char** args, int args_len)
 
                 fd_file = openat(fd_dir, filename_part, O_WRONLY | O_CREAT | O_NOFOLLOW, S_IRUSR | S_IWUSR);
                 if (fd_file == -1) {
+                    err = "failed to create file";
                     fprintf(stderr, "error: open: %s\n", strerror(errno));
                     goto fail;
                 }
@@ -1461,8 +1569,8 @@ int cmd_recv(char** args, int args_len)
                     }
 
                     if (msg_chunk.index != i) {
-                        fprintf(stderr, "error: received bad index: want %" PRIu64 " have %" PRIu64 "\n", i, msg_chunk.index);
                         err = "unexpected index";
+                        fprintf(stderr, "error: received bad index: want %" PRIu64 " have %" PRIu64 "\n", i, msg_chunk.index);
                         break;
                     }
 
@@ -1470,16 +1578,16 @@ int cmd_recv(char** args, int args_len)
                     {
                         const u32 want = (i + 1 < num_chunks) ? msg_file.chunk_len : (u32)(msg_file.size - i * (u64)msg_file.chunk_len);
                         if (msg_chunk.len != want) {
-                            fprintf(stderr, "error: bad chunk length for chunk #%" PRIu64 ": want %" PRIu32 " have %" PRIu32 "\n", i, want, msg_chunk.len);
                             err = "bad chunk length";
+                            fprintf(stderr, "error: bad chunk length for chunk #%" PRIu64 ": want %" PRIu32 " have %" PRIu32 "\n", i, want, msg_chunk.len);
                             break;
                         }
                     }
 
                     XXH64_hash_t h = XXH3_64bits(msg_chunk.data, msg_chunk.len);
                     if (h != msg_chunk.hash) {
-                        fprintf(stderr, "error: chunk#%" PRIu64 " has diff hash: want %" PRIu64 " have %" PRIu64 "\n", i, msg_chunk.hash, h);
                         err = "wrong hash";
+                        fprintf(stderr, "error: chunk#%" PRIu64 " has diff hash: want %" PRIu64 " have %" PRIu64 "\n", i, msg_chunk.hash, h);
                         break;
                     }
 
@@ -1510,6 +1618,7 @@ int cmd_recv(char** args, int args_len)
             default: {
                 err = "unexpected msg";
                 fprintf(stderr, "error: unexpected msg: %" PRIu8 "\n", header.msg_kind);
+                goto fail;
             } break;
 
             }
@@ -1533,6 +1642,9 @@ int cmd_recv(char** args, int args_len)
 
     // fail
 fail:
+
+    send_err(conn, err);
+
     if (fd_file != -1) close(fd_file);
     if (fd_dir != -1) close(fd_dir);
     if (conn.fd != -1) close(conn.fd);
