@@ -66,9 +66,11 @@ typedef int64_t  i64;
 
 #define unc_static_assert(cond) typedef char UNC_CAT(unc_static_assert_, __LINE__)[(cond) ? 1 : -1]
 
+#define UNC_PART_SUFFIX ".part"
+
 enum {
     UNC_NAME_MAX = 255,
-    UNC_PART_SUFFIX_LEN = 5, // ".part"
+    UNC_PART_SUFFIX_LEN = 5, // strlen(UNC_PART_SUFFIX)
 
     UNC_PROTOCOL_VERSION = 1,
     UNC_PORT_DEFAULT = 10224,
@@ -76,10 +78,14 @@ enum {
     UNC_TCP_WAIT_TIMEOUT_MS = 60000,
     UNC_TCP_CONNECT_TIMEOUT_MS = 5000,
     UNC_CHUNK_LEN_MAX = 16 * 1024 * 1024,
+    UNC_CHUNK_LEN_DEFAULT = 512 * 1024, // what the sender uses
     UNC_ERROR_TEXT_MAX = 200,
 };
 
-unc_static_assert(sizeof(off_t) == 8);
+// compile-time checks: each one turns an assumption the code relies on into a build error
+unc_static_assert(sizeof(off_t) == 8);                                   // offsets past 2 GiB must not wrap (32-bit machines)
+unc_static_assert(sizeof(UNC_PART_SUFFIX) - 1 == UNC_PART_SUFFIX_LEN);   // the 250-char name limit is computed from it
+unc_static_assert(UNC_CHUNK_LEN_DEFAULT > 0 && UNC_CHUNK_LEN_DEFAULT <= UNC_CHUNK_LEN_MAX); // the receiver must accept what we send
 
 typedef const char* Error;
 
@@ -606,6 +612,8 @@ typedef enum MsgKind {
     MSG_KIND_ERROR,
 } MsgKind;
 
+unc_static_assert(MSG_KIND_ERROR <= UINT8_MAX); // the kind travels as a u8
+
 typedef struct MsgHeader {
     u8 msg_kind;
     u32 msg_len;
@@ -648,7 +656,15 @@ enum {
     MSG_HEADER_LEN = sizeof(u8) + sizeof(u32),
     MSG_HANDSHAKE_LEN = sizeof(u32) + sizeof(u32),
     MSG_START_LEN = sizeof(u64),
+    MSG_CHUNK_PREFIX_LEN = sizeof(u64) + sizeof(u64) + sizeof(u32), // index, hash, len; the data follows
 };
+
+// the wire format: a changed field type must be a deliberate edit, not a silent one
+unc_static_assert(MSG_HEADER_LEN == 5);
+unc_static_assert(MSG_HANDSHAKE_LEN == 8);
+unc_static_assert(MSG_START_LEN == 8);
+unc_static_assert(MSG_CHUNK_PREFIX_LEN == 20);
+unc_static_assert((u64)UNC_CHUNK_LEN_MAX + MSG_CHUNK_PREFIX_LEN <= UNC_MSG_LEN_MAX); // the largest chunk frame fits
 
 static
 void msg_header_serialize(MsgHeader self, Buffer* b)
@@ -786,7 +802,7 @@ Error msg_error_deserialize(MsgError* self, Buffer b)
 static
 u32 msg_chunk_len(u32 len)
 {
-    return sizeof(u64) + sizeof(u64) + sizeof(u32) + sizeof(u8) * len;
+    return MSG_CHUNK_PREFIX_LEN + len;
 }
 
 static
@@ -1352,7 +1368,7 @@ int cmd_recv(char** args, int args_len)
 
         char filename_part[UNC_NAME_MAX + 1]; // name (at most 250) + ".part" + NUL
         {
-            int n = snprintf(filename_part, sizeof(filename_part), "%s.part", filename_full);
+            int n = snprintf(filename_part, sizeof(filename_part), "%s" UNC_PART_SUFFIX, filename_full);
             if (n < 0 || (size_t)n >= sizeof(filename_part)) {
                 err = "filename_part too long";
                 fprintf(stderr, "error: %s\n", err);
@@ -1737,7 +1753,7 @@ int cmd_send(char** args, int args_len)
     const u32 num_files = 1;
 
     // sensible defaults
-    const u32 chunk_len = 512 * 1024;
+    const u32 chunk_len = UNC_CHUNK_LEN_DEFAULT;
 
     int file_fd = -1;
     u64 file_size = 0;
