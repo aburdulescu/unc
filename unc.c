@@ -59,27 +59,26 @@ typedef int16_t  i16;
 typedef int32_t  i32;
 typedef int64_t  i64;
 
-__attribute__((noreturn))
-static
-void unc_assert_fail(const char *expr, const char *file, int line, const char *func)
-{
-	fprintf(stderr, "assertion failed: '%s' %s() %s:%d\n", expr, func, file, line);
-	abort();
-}
+#define UNC_CAT2(a, b) a##b
+#define UNC_CAT(a, b) UNC_CAT2(a, b)
 
-#define unc_assert(x) ((void)((x) || (unc_assert_fail(#x, __FILE__, __LINE__, __func__), 0)))
+#define unc_assert(x) ((void)((x) || (fprintf(stderr, "assertion failed: '%s' %s() %s:%d\n", #x, __func__, __FILE__, __LINE__), abort(), 0)))
+
+#define unc_static_assert(cond) typedef char UNC_CAT(unc_static_assert_, __LINE__)[(cond) ? 1 : -1]
 
 enum {
     UNC_PATH_MAX = 4096,
     UNC_NAME_MAX = 255,
     UNC_PART_SUFFIX_LEN = 5, // ".part"
+
+    UNC_PROTOCOL_VERSION = 1,
+    UNC_MSG_LEN_MAX = 32 * 1024 * 1024,
+    UNC_TCP_WAIT_TIMEOUT_MS = 60000,
+    UNC_TCP_CONNECT_TIMEOUT_MS = 5000,
+    UNC_CHUNK_LEN_MAX = 16 * 1024 * 1024,
 };
 
-static const u32 UNC_PROTOCOL_VERSION = 1;
-static const u32 UNC_MSG_LEN_MAX = 32 * 1024 * 1024;
-static const u32 UNC_TCP_WAIT_TIMEOUT_MS = 60000;
-static const u32 UNC_TCP_CONNECT_TIMEOUT_MS = 5000;
-static const u32 UNC_CHUNK_LEN_MAX = 16 * 1024 * 1024;
+unc_static_assert(sizeof(off_t) == 8);
 
 typedef const char* Error;
 
@@ -100,7 +99,7 @@ void* unc_realloc(void* p, size_t n)
 }
 
 static
-char* unc_strndup(const char* s1, u32 n)
+char* unc_strndup(const char* s1, u64 n)
 {
     char* s2 = strndup(s1, n);
     unc_assert(s2 != NULL);
@@ -555,6 +554,11 @@ typedef struct MsgHeader {
     u32 msg_len;
 } MsgHeader;
 
+typedef struct MsgError {
+    u32 error_len;
+    char* error;
+} MsgError;
+
 typedef struct MsgHandshake {
     u32 version;
     u32 num_files;
@@ -638,6 +642,8 @@ static
 Error msg_file_deserialize(MsgFile* self, Buffer b)
 {
     self->size = buffer_u64_get(&b);
+    if (self->size > INT64_MAX) return "file size too big";
+
     self->chunk_len = buffer_u32_get(&b);
     if (self->chunk_len == 0 || self->chunk_len > UNC_CHUNK_LEN_MAX) return "bad chunk_len";
 
@@ -651,7 +657,7 @@ Error msg_file_deserialize(MsgFile* self, Buffer b)
 }
 
 static
-u32 msg_have_len(u32 hashes_len)
+u64 msg_have_len(u64 hashes_len)
 {
     return sizeof(u32) + hashes_len * sizeof(u64);
 }
@@ -725,7 +731,7 @@ Error send_msg(TcpConnection conn, MsgKind msg)
     const u32 buf_len = sizeof(buf_ptr);
     {
         Buffer buf = { .len = buf_len, .ptr = buf_ptr };
-        const MsgHeader header = { .msg_kind = msg, .msg_len = 0 };
+        const MsgHeader header = { .msg_kind = (u8)msg, .msg_len = 0 };
         msg_header_serialize(header, &buf);
         if (buf.err != NULL) return buf.err;
     }
@@ -805,7 +811,8 @@ Error send_msg_file(TcpConnection conn, MsgFile msg)
 static
 Error send_msg_have(TcpConnection conn, MsgHave msg)
 {
-    const u32 msg_len = msg_have_len(msg.hashes_len);
+    const u32 msg_len = (u32)msg_have_len(msg.hashes_len);
+    if (msg_len > UNC_MSG_LEN_MAX) return "file too big and cannot be tranferred";
     const u32 buf_len = MSG_HEADER_LEN + msg_len;
     u8* buf_ptr = unc_malloc(buf_len);
     {
@@ -902,12 +909,12 @@ void hashes_append(Hashes* self, u64 v)
 static
 Error file_read(int fd, u64 offset, u8* buf, u32 buf_len, u32* actual_len)
 {
-    size_t n = 0;
+    u32 n = 0;
 
     while (n < buf_len) {
-        ssize_t nr = pread(fd, buf + n, buf_len - n, offset + n);
+        ssize_t nr = pread(fd, buf + n, buf_len - n, (off_t)(offset + n));
         if (nr > 0) {
-            n += (size_t)nr;
+            n += (u32)nr;
             continue;
         }
 
@@ -927,15 +934,15 @@ Error file_read(int fd, u64 offset, u8* buf, u32 buf_len, u32* actual_len)
 static
 Error file_write(int fd, u64 offset, const u8* buf, u32 buf_len)
 {
-    size_t n = 0;
+    u32 n = 0;
 
     while (n < buf_len) {
-        ssize_t nw = pwrite(fd, buf + n, buf_len - n, offset + n);
+        ssize_t nw = pwrite(fd, buf + n, buf_len - n, (off_t)(offset + n));
 
         if (nw == 0) return "write returned 0";
 
         if (nw > 0) {
-            n += (size_t)nw;
+            n += (u32)nw;
             continue;
         }
 
@@ -1021,7 +1028,7 @@ Error open_and_hash(int dir_fd, const char* filename, u8* chunk, u32 chunk_len, 
 static
 Error file_sync(int base_dir_fd, int file_fd, u64 size, const char* src_name, const char* dst_name)
 {
-    if (ftruncate(file_fd, size) == -1) {
+    if (ftruncate(file_fd, (off_t)size) == -1) {
         fprintf(stderr, "error: ftruncate: %s\n", strerror(errno));
         return error_from_errno(errno);
     }
@@ -1125,7 +1132,7 @@ int cmd_recv(char** args, int args_len)
         }
 
         if (msg.version != UNC_PROTOCOL_VERSION) {
-            fprintf(stderr, "error: unexpected protocol version: want %" PRIu32 "\n", UNC_PROTOCOL_VERSION);
+            fprintf(stderr, "error: unexpected protocol version: want %d\n", UNC_PROTOCOL_VERSION);
             goto fail;
         }
 
@@ -1159,6 +1166,15 @@ int cmd_recv(char** args, int args_len)
         }
 
         const u64 num_chunks = msg_file.size / msg_file.chunk_len + (msg_file.size % msg_file.chunk_len != 0);
+
+        // avoid msg overflow
+        {
+            const u64 msg_len = msg_have_len(num_chunks + 1);
+            if (msg_len > UNC_MSG_LEN_MAX) {
+                fprintf(stderr, "error: file too big and cannot be tranferred\n");
+                goto fail;
+            }
+        }
 
         err = filename_validate(msg_file.name, msg_file.name_len);
         if (err != NULL) {
@@ -1550,7 +1566,18 @@ int cmd_send(char** args, int args_len)
             goto fail;
         }
 
-        file_size = st.st_size;
+        file_size = (u64)st.st_size;
+    }
+
+    const u64 num_chunks = file_size / chunk_len + (file_size % chunk_len != 0);
+
+    // avoid msg overflow
+    {
+        const u64 msg_len = msg_have_len(num_chunks + 1);
+        if (msg_len > UNC_MSG_LEN_MAX) {
+            fprintf(stderr, "error: file too big and cannot be tranferred\n");
+            goto fail;
+        }
     }
 
     // connect to receiver
@@ -1581,7 +1608,7 @@ int cmd_send(char** args, int args_len)
     // send FILE
     {
         char* name = unc_strdup(filepath_base(filepath));
-        const u32 name_len = strlen(name);
+        const u32 name_len = (u32)strlen(name);
 
         Error err = filename_validate(name, name_len);
         if (err != NULL) {
@@ -1603,12 +1630,10 @@ int cmd_send(char** args, int args_len)
         }
     }
 
-    const u64 num_chunks = file_size / chunk_len + (file_size % chunk_len != 0);
-
     // recv HAVE
     MsgHave msg_have = {0};
     {
-        const u32 msg_len = msg_have_len(num_chunks + 1);
+        const u32 msg_len = (u32)msg_have_len(num_chunks + 1);
         Buffer payload = {0};
         Error err = recv_msg(conn, MSG_KIND_HAVE, msg_len, NULL, &payload);
         if (err != NULL) {

@@ -73,6 +73,8 @@ pub fn build(b: *std.Build) void {
                 "-Wimplicit-fallthrough",
                 "-Wdouble-promotion",
                 "-Wfloat-equal",
+                "-Wconversion",
+                "-Wformat-signedness",
                 "-D_FORTIFY_SOURCE=2",
                 "-fstack-protector-strong",
                 "-D_POSIX_C_SOURCE=200809L",

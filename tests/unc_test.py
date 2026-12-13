@@ -696,6 +696,37 @@ def skip_on_full_file_of_wrong_size(t):
             raise Fail('sk2.bin was changed')
 
 
+@test('hostile', 'size-int64')
+def size_above_int64_max(t):
+    # off_t is signed: a size of 2^63 or more turns negative in ftruncate and pwrite.
+    # The receiver must refuse it at FILE, before hashing or answering with HAVE.
+    with Receiver(t, t.dst) as r:
+        c = Client()
+        c.send(m_handshake(), m_file(2 ** 63 + 1, CHUNK, b'neg.bin'))
+        got = c.reply()
+        c.close()
+        rc, _ = r.finish()
+    if got is not None:
+        raise Fail('receiver answered FILE (message kind %d) instead of refusing the size' % got)
+    expect_rejected(t, rc, 'neg.bin')
+
+
+@test('hostile', 'size-int64')
+def file_whose_have_cannot_fit(t):
+    # 1 TiB in 1-byte chunks: 2^40 chunks, far more hashes than one HAVE can carry.
+    # The receiver must refuse at FILE, like the sender does before dialing; otherwise
+    # a hostile sender can make it hash an existing file one byte at a time.
+    with Receiver(t, t.dst) as r:
+        c = Client()
+        c.send(m_handshake(), m_file(2 ** 40, 1, b'tiny_chunks.bin'))
+        got = c.reply()
+        c.close()
+        rc, _ = r.finish()
+    if got is not None:
+        raise Fail('receiver answered FILE (message kind %d) although its HAVE could not fit' % got)
+    expect_rejected(t, rc, 'tiny_chunks.bin')
+
+
 @test('hostile')
 def name_of_250_characters(t):
     t.transfer('n' * 246 + '.bin', rand(1000))
@@ -903,6 +934,20 @@ def source_shrinks_while_sending(t):
         raise Fail('sender sent chunk %d with %d bytes, FILE promised %d (source shrank)' % bad)
     if sp.returncode == 0:
         raise Fail('sender exited 0 although its file shrank: %r' % err.strip()[-200:])
+
+
+@test('sender', 'size-int64')
+def file_too_large_refused_before_dial(t):
+    # A 4 TiB sparse file needs more hashes than one HAVE can carry (about 2 TiB at
+    # 512 KiB chunks). The sender must say so before dialing, not truncate the limit.
+    p = t.path('src', 'huge.bin')
+    with open(p, 'wb') as f:
+        f.truncate(4 * 1024 ** 4)                  # sparse: takes no disk space
+    rc, err, _ = send(p, timeout=10)               # no receiver on purpose
+    if rc == 0 or rc == 'timeout':
+        raise Fail('rc=%s' % rc)
+    if 'tcp_dial' in err or 'refused' in err.lower():
+        raise Fail('sender tried to connect instead of refusing the size: %r' % err.strip().splitlines()[-1])
 
 
 @test('sender', 'hash-before-dial')
