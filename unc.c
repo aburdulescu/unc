@@ -1128,8 +1128,6 @@ int cmd_recv(char** args, int args_len)
 
     fprintf(stderr, "connection from %s\n", conn_addr.str);
 
-    i64 t0 = time_now();
-
     // recv HANDSHAKE
     {
         MsgHandshake msg = {0};
@@ -1163,6 +1161,8 @@ int cmd_recv(char** args, int args_len)
             goto fail;
         }
     }
+
+    i64 t0 = time_now();
 
     // recv FILE
     MsgFile msg_file = {0};
@@ -1521,7 +1521,7 @@ int cmd_recv(char** args, int args_len)
             "size %.3f MiB transfer %.3f MiB time %.3f s file %s\n",
             (double)msg_file.size / 1024.0 / 1024.0,
             (double)transfer_size / 1024.0 / 1024.0,
-            time_delta(t0) / 100.0,
+            time_delta(t0) / 1000.0,
             msg_file.name);
 
     // cleanup
@@ -1564,8 +1564,6 @@ int cmd_send(char** args, int args_len)
     int file_fd = -1;
     u64 file_size = 0;
     TcpConnection conn = {.fd = -1};
-
-    i64 t0 = time_now();
 
     // open the file
     {
@@ -1624,6 +1622,8 @@ int cmd_send(char** args, int args_len)
             goto fail;
         }
     }
+
+    i64 t0 = time_now();
 
     // send FILE
     {
