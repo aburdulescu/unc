@@ -350,13 +350,16 @@ Error tcp_recv_all(int fd, void* buffer, size_t size)
     uint8_t* p = buffer;
     size_t remaining = size;
 
+    // the socket is non-blocking: try first, and wait in poll only when there is nothing to read yet
     while (remaining > 0) {
-        Error err = tcp_wait(fd, POLLIN);
-        if (err != NULL) return err;
-
         ssize_t n = recv(fd, p, remaining, 0);
         if (n < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                Error err = tcp_wait(fd, POLLIN);
+                if (err != NULL) return err;
+                continue;
+            }
             return error_from_errno(errno);
         }
 
@@ -375,13 +378,16 @@ Error tcp_send_all(int fd, const void* buffer, size_t size)
     const uint8_t* p = buffer;
     size_t remaining = size;
 
+    // the socket is non-blocking: try first, and wait in poll only when the send buffer is full
     while (remaining > 0) {
-        Error err = tcp_wait(fd, POLLOUT);
-        if (err != NULL) return err;
-
         ssize_t n = send(fd, p, remaining, MSG_NOSIGNAL);
         if (n < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                Error err = tcp_wait(fd, POLLOUT);
+                if (err != NULL) return err;
+                continue;
+            }
             return error_from_errno(errno);
         }
 
