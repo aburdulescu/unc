@@ -21,6 +21,12 @@ tests build with the same flags.
 
 Test:
 
-python3 tests/unc_test.py --unit
+zig build unit                  unit checks: parsers, names, resume model
+zig build e2e                   end-to-end tests
+zig build e2e -- -k resume      only tests whose name contains "resume"
+zig build fuzz                  fuzzing through the sockets
+zig build bench                 time transfers with an optimised build
 
-See tests/README.txt.
+unit, e2e and fuzz use AddressSanitizer and UBSan, so they also need cc.
+
+See tests/readme.txt.

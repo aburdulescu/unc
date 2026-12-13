@@ -61,6 +61,117 @@ const c_flags = [_][]const u8{
     "-std=c99",
 };
 
+// c_flags without -D_FORTIFY_SOURCE, which needs optimisation: for debug builds (tests)
+const debug_c_flags = blk: {
+    var out: [c_flags.len][]const u8 = undefined;
+    var n: usize = 0;
+    for (c_flags) |f| {
+        if (std.mem.startsWith(u8, f, "-D_FORTIFY_SOURCE")) continue;
+        out[n] = f;
+        n += 1;
+    }
+    const final = out[0..n].*;
+    break :blk final;
+};
+
+// Four separate steps, each with its own flags after --:
+//   zig build unit                       tests/unit_check.c: parsers, names and the
+//                                        resume model, fuzzed directly; cached, so it
+//                                        reruns only when unc.c or unit_check.c change
+//   zig build e2e                        tests/unc_test.zig against a real unc:
+//   zig build e2e -- -k resume --keep    transfers, hostile peers, interruptions;
+//                                        always runs
+//   zig build fuzz                       tests/unc_fuzz.zig: random sessions and
+//   zig build fuzz -- --cases 5000       replies through the real sockets; always runs
+//   zig build bench                      tests/unc_bench.zig: timed transfers with an
+//   zig build bench -- 1024              optimised unc (MiB, default 256)
+// unit, e2e and fuzz build their C code with the system cc and ASan + UBSan (zig's own
+// compiler has no ASan); -Dtest-cc=clang picks another compiler (default: cc).
+fn addTests(b: *std.Build) void {
+    const host = b.graph.host;
+    const cc = b.option([]const u8, "test-cc", "C compiler for the ASan/UBSan test builds (default: cc)") orelse "cc";
+
+    // unit
+    const unit = sanitizedBuild(b, cc, "tests/unit_check.c", "unit_check-asan");
+    const run_unit = std.Build.Step.Run.create(b, "run unit_check");
+    run_unit.addFileArg(unit);
+    setSanitizerEnv(run_unit);
+    run_unit.expectExitCode(0); // a checked, side-effect-free run is cached by zig
+    b.step("unit", "unit_check.c with ASan + UBSan: parsers, names, resume model").dependOn(&run_unit.step);
+
+    // e2e and fuzz: Zig programs that run the same sanitized unc
+    const unc = sanitizedBuild(b, cc, "unc.c", "unc-asan");
+    const run_e2e = runAgainstUnc(b, "unc_test", "tests/unc_test.zig", unc);
+    b.step("e2e", "end-to-end tests with ASan + UBSan (after --: -k NAME, --keep)").dependOn(&run_e2e.step);
+    const run_fuzz = runAgainstUnc(b, "unc_fuzz", "tests/unc_fuzz.zig", unc);
+    b.step("fuzz", "fuzzing through the sockets with ASan + UBSan (after --: -k NAME, --cases N, --seed S, --case K, --keep)").dependOn(&run_fuzz.step);
+
+    // bench: the same flags as the release targets
+    const unc_fast = b.addExecutable(.{
+        .name = "unc-bench",
+        .root_module = b.createModule(.{ .target = host, .optimize = .fast, .link_libc = true }),
+    });
+    unc_fast.root_module.addCSourceFile(.{ .file = b.path("unc.c"), .flags = &c_flags });
+    const bench = b.addExecutable(.{
+        .name = "unc_bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/unc_bench.zig"),
+            .target = host,
+            .optimize = .fast,
+            .link_libc = true,
+        }),
+    });
+    const run_bench = b.addRunArtifact(bench);
+    run_bench.addArtifactArg(unc_fast);
+    run_bench.addPassthruArgs(); // zig build bench -- MIB
+    run_bench.has_side_effects = true;
+    b.step("bench", "time transfers with an optimised unc (after --: MIB, default 256)").dependOn(&run_bench.step);
+}
+
+/// builds the Zig program at `root` and runs it with the unc at `unc` as its first
+/// argument, then the arguments after --; always runs, never cached
+fn runAgainstUnc(b: *std.Build, name: []const u8, root: []const u8, unc: std.Build.LazyPath) *std.Build.Step.Run {
+    const exe = b.addExecutable(.{
+        .name = name,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path(root),
+            .target = b.graph.host,
+            .optimize = .debug,
+            .link_libc = true,
+        }),
+    });
+    const run = b.addRunArtifact(exe);
+    run.addFileArg(unc);
+    run.addPassthruArgs();
+    setSanitizerEnv(run);
+    run.has_side_effects = true;
+    return run;
+}
+
+/// `cc DEBUG_FLAGS -g -fsanitize=address,undefined SRC -o NAME`, cached by zig;
+/// unc.c and xxhash.h are declared as inputs because unit_check.c includes them
+fn sanitizedBuild(b: *std.Build, cc: []const u8, src: []const u8, name: []const u8) std.Build.LazyPath {
+    const cmd = b.addSystemCommand(&.{cc});
+    cmd.addArgs(&debug_c_flags);
+    cmd.addArgs(&.{
+        "-Wno-unknown-warning-option", // an older clang lacks -Wformat-signedness: skip it, don't fail
+        "-g",
+        "-fno-omit-frame-pointer",
+        "-fsanitize=address,undefined",
+    });
+    cmd.addFileArg(b.path(src));
+    cmd.addFileInput(b.path("unc.c"));
+    cmd.addFileInput(b.path("xxhash.h"));
+    cmd.addArg("-o");
+    return cmd.addOutputFileArg(name);
+}
+
+fn setSanitizerEnv(run: *std.Build.Step.Run) void {
+    // unc does not free by design (short-lived process), so no leak reports
+    run.setEnvironmentVariable("ASAN_OPTIONS", "detect_leaks=0");
+    run.setEnvironmentVariable("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1");
+}
+
 // "linux-arm", "macos-aarch64", ...: the same names as the output files without "unc-"
 fn targetName(b: *std.Build, q: std.Target.Query) []const u8 {
     return b.fmt("{s}-{s}", .{ @tagName(q.os_tag.?), @tagName(q.cpu_arch.?) });
@@ -94,6 +205,8 @@ pub fn build(b: *std.Build) void {
             @compileError("Your zig version is not supported, need version " ++ needed);
         }
     }
+
+    addTests(b);
 
     const selection = b.option(
         []const u8,
