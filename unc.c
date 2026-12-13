@@ -213,12 +213,23 @@ Error tcp_listen(TcpListener* self, const char* address, int port)
 }
 
 static
-int tcp_accept(TcpListener self, TcpConnection* conn)
+Error tcp_accept(TcpListener self, TcpConnection* conn, IpString* peer)
 {
-    int fd = accept(self.fd, NULL, NULL);
-    if (fd == -1) return errno;
+    struct sockaddr_storage addr = {0};
+    socklen_t addr_len = sizeof(addr);
+
+    int fd = accept(self.fd, (struct sockaddr*)&addr, &addr_len);
+    if (fd == -1) return error_from_errno(errno);
+
     conn->fd = fd;
-    return 0;
+
+    IpString ip = {0};
+    int rc = getnameinfo((struct sockaddr*)&addr, addr_len, ip.str, sizeof(ip.str), NULL, 0, NI_NUMERICHOST);
+    if (rc != 0) snprintf(ip.str, sizeof(ip.str), "?");
+
+    *peer = ip;
+
+    return NULL;
 }
 
 static
@@ -1101,9 +1112,10 @@ int cmd_recv(char** args, int args_len)
 
     fprintf(stderr, "listening on %s:%d\n", address, port);
 
-    int rc = tcp_accept(listener, &conn);
-    if (rc != 0) {
-        fprintf(stderr, "error: tcp_accept: %s\n", strerror(rc));
+    IpString conn_addr = {0};
+    err = tcp_accept(listener, &conn, &conn_addr);
+    if (err != NULL) {
+        fprintf(stderr, "error: tcp_accept: %s\n", err);
         goto fail;
     }
     close(listener.fd);
@@ -1113,6 +1125,10 @@ int cmd_recv(char** args, int args_len)
         fprintf(stderr, "error: tcp_set_nonblocking: %s\n", err);
         goto fail;
     }
+
+    fprintf(stderr, "connection from %s\n", conn_addr.str);
+
+    i64 t0 = time_now();
 
     // recv HANDSHAKE
     {
@@ -1149,8 +1165,9 @@ int cmd_recv(char** args, int args_len)
     }
 
     // recv FILE
+    MsgFile msg_file = {0};
+    u64 transfer_size = 0;
     {
-        MsgFile msg_file = {0};
         {
             Buffer payload = {0};
             err = recv_msg(conn, MSG_KIND_FILE, UNC_MSG_LEN_MAX, NULL, &payload);
@@ -1181,10 +1198,6 @@ int cmd_recv(char** args, int args_len)
             fprintf(stderr, "error: invalid filename: %s\n", err);
             goto fail;
         }
-
-        fprintf(stderr, "msg_file.size = %" PRIu64 "\n", msg_file.size);
-        fprintf(stderr, "msg_file.chunk_len = %" PRIu32 "\n", msg_file.chunk_len);
-        fprintf(stderr, "msg_file.name = %s\n", msg_file.name);
 
         u8* chunk = unc_malloc(msg_file.chunk_len);
 
@@ -1475,6 +1488,8 @@ int cmd_recv(char** args, int args_len)
                         fprintf(stderr, "error: chunk_write: %s\n", err);
                         break;
                     }
+
+                    transfer_size += msg_chunk.len;
                 }
                 if (err != NULL) goto fail;
 
@@ -1483,8 +1498,6 @@ int cmd_recv(char** args, int args_len)
                     fprintf(stderr, "error: file_sync: %s\n", err);
                     goto fail;
                 }
-
-                fprintf(stderr, "file was transferred\n");
 
                 // send DONE
                 err = send_msg(conn, MSG_KIND_DONE);
@@ -1503,6 +1516,13 @@ int cmd_recv(char** args, int args_len)
             if (err != NULL) goto fail;
         }
     }
+
+    fprintf(stderr,
+            "size %.3f MiB transfer %.3f MiB time %.3f s file %s\n",
+            (double)msg_file.size / 1024.0 / 1024.0,
+            (double)transfer_size / 1024.0 / 1024.0,
+            time_delta(t0) / 100.0,
+            msg_file.name);
 
     // cleanup
     if (fd_file != -1) close(fd_file);
@@ -1729,11 +1749,11 @@ int cmd_send(char** args, int args_len)
     }
 
     fprintf(stderr,
-            "%s: size %.3f MiB transfer %.3f MiB time %.3f s\n",
-            filepath_base(filepath),
+            "size %.3f MiB transfer %.3f MiB time %.3f s file %s\n",
             (double)file_size / 1024.0 / 1024.0,
             (double)transfer_size / 1024.0 / 1024.0,
-            time_delta(t0) / 1000.0);
+            time_delta(t0) / 1000.0,
+            filepath);
 
     // cleanup
     if (file_fd != -1) close(file_fd);
