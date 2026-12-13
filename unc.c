@@ -1318,6 +1318,8 @@ int cmd_recv(char** args, int args_len)
             CANDIDATE_KIND_FULL,
         } candidate_kind = CANDIDATE_KIND_NONE;
 
+        u64 candidate_size = 0;
+
         // check for part
         struct stat st = {0};
         if (fstatat(fd_dir, filename_part, &st, AT_SYMLINK_NOFOLLOW) == -1) {
@@ -1340,6 +1342,8 @@ int cmd_recv(char** args, int args_len)
                 // errno == ENOENT -> full does not exist
 
                 // part and full do not exist
+                candidate_kind = CANDIDATE_KIND_NONE;
+                candidate_size = 0;
             } else {
                 // full exists
                 if (!S_ISREG(st.st_mode)) {
@@ -1353,6 +1357,7 @@ int cmd_recv(char** args, int args_len)
                     goto fail;
                 }
                 candidate_kind = CANDIDATE_KIND_FULL;
+                candidate_size = (u64)st.st_size;
             }
         } else {
             // part exists
@@ -1367,6 +1372,7 @@ int cmd_recv(char** args, int args_len)
                 goto fail;
             }
             candidate_kind = CANDIDATE_KIND_PART;
+            candidate_size = (u64)st.st_size;
         }
 
         // send HAVE
@@ -1407,6 +1413,11 @@ int cmd_recv(char** args, int args_len)
             case MSG_KIND_SKIP: {
                 switch (candidate_kind) {
                 case CANDIDATE_KIND_FULL:  {
+                    if (candidate_size != msg_file.size) {
+                        err = "skip requested but candidate size does not match file size";
+                        fprintf(stderr, "error: %s\n", err);
+                        goto fail;
+                    }
                     err = send_msg(conn, MSG_KIND_DONE);
                     if (err != NULL) {
                         fprintf(stderr, "error: send_msg_done: %s\n", err);
@@ -1415,6 +1426,12 @@ int cmd_recv(char** args, int args_len)
                 } break;
 
                 case CANDIDATE_KIND_PART: {
+                    if (candidate_size != msg_file.size) {
+                        err = "skip requested but candidate size does not match file size";
+                        fprintf(stderr, "error: %s\n", err);
+                        goto fail;
+                    }
+
                     // part exists and matches -> rename to full
                     int fd = openat(fd_dir, filename_part, O_WRONLY | O_NOFOLLOW);
                     if (fd == -1) {
@@ -1539,7 +1556,7 @@ int cmd_recv(char** args, int args_len)
 
                 }
 
-                // 4. recv chunks -> write to part -> rename(part, target) -> send DONE
+                // recv chunks -> write to part -> rename(part, target) -> send DONE
 
                 fd_file = openat(fd_dir, filename_part, O_WRONLY | O_CREAT | O_NOFOLLOW, S_IRUSR | S_IWUSR);
                 if (fd_file == -1) {
@@ -1797,6 +1814,15 @@ int cmd_send(char** args, int args_len)
             Error err = file_read(file_fd, i * (u64)chunk_len, chunk, chunk_len, &actual_len);
             if (err != NULL) {
                 fprintf(stderr, "error: file_read: %s\n", err);
+                goto fail;
+            }
+
+            const u32 want_len = (i + 1 < num_chunks) ? chunk_len : (u32)(file_size - i * (u64)chunk_len);
+            if (actual_len != want_len) {
+                fprintf(stderr,
+                        "error: file changed while sending: chunk #%" PRIu64 " has unexpected size: want %" PRIu32 " have %" PRIu32 "\n", i,
+                        want_len,
+                        actual_len);
                 goto fail;
             }
 
