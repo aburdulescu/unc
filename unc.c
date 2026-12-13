@@ -159,6 +159,32 @@ typedef struct TcpConnection {
     int fd;
 } TcpConnection;
 
+// collects why each address failed, so the final error names the real reasons
+// ("127.0.0.1:10224: connect: Connection refused") instead of a fixed text;
+// nothing is printed when a later address works
+typedef struct Reasons {
+    char text[512];
+    size_t len;
+} Reasons;
+
+static
+void reasons_add(Reasons* self, const char* ip, int port, const char* what, const char* why)
+{
+    if (self->len >= sizeof(self->text) - 1) return;
+    int n = snprintf(self->text + self->len, sizeof(self->text) - self->len, "%s%s:%d: %s: %s",
+                     self->len > 0 ? "; " : "", ip, port, what, why);
+    if (n < 0) return;
+    self->len += (size_t)n;
+    if (self->len >= sizeof(self->text)) self->len = sizeof(self->text) - 1;  // truncated
+}
+
+static
+Error reasons_error(const Reasons* self)
+{
+    if (self->len == 0) return "no usable address";
+    return unc_strdup(self->text);
+}
+
 static
 Error tcp_listen(TcpListener* self, const char* address, int port)
 {
@@ -175,27 +201,31 @@ Error tcp_listen(TcpListener* self, const char* address, int port)
     int rc = getaddrinfo(address, port_str, &hints, &res);
     if (rc != 0) return gai_strerror(rc);
 
+    Reasons reasons = {0};
     for (struct addrinfo* rp = res; rp != NULL; rp = rp->ai_next) {
-        int fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-        if (fd < 0) continue;
-
         IpString ip = ip_string_from(rp);
+
+        int fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (fd < 0) {
+            reasons_add(&reasons, ip.str, port, "socket", strerror(errno));
+            continue;
+        }
 
         int opt = 1;
         if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
-            fprintf(stderr, "warning: tcp_listen (%s:%d): %s\n", ip.str, port, strerror(errno));
+            reasons_add(&reasons, ip.str, port, "setsockopt", strerror(errno));
             close(fd);
             continue;
         }
 
         if (bind(fd, rp->ai_addr, rp->ai_addrlen) < 0) {
-            fprintf(stderr, "warning: tcp_listen (%s:%d): %s\n", ip.str, port, strerror(errno));
+            reasons_add(&reasons, ip.str, port, "bind", strerror(errno));
             close(fd);
             continue;
         }
 
         if (listen(fd, SOMAXCONN) < 0) {
-            fprintf(stderr, "warning: tcp_listen (%s:%d): %s\n", ip.str, port, strerror(errno));
+            reasons_add(&reasons, ip.str, port, "listen", strerror(errno));
             close(fd);
             continue;
         }
@@ -210,7 +240,7 @@ Error tcp_listen(TcpListener* self, const char* address, int port)
     freeaddrinfo(res);
 
     // all attempts failed
-    return "failed to create socket";
+    return reasons_error(&reasons);
 }
 
 static
@@ -248,23 +278,27 @@ Error tcp_dial(TcpConnection* self, const char* address, int port, int timeout_m
     int rc = getaddrinfo(address, port_str, &hints, &res);
     if (rc != 0) return gai_strerror(rc);
 
+    Reasons reasons = {0};
     for (struct addrinfo* rp = res; rp != NULL; rp = rp->ai_next) {
-        int fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-        if (fd < 0) continue;
-
         IpString ip = ip_string_from(rp);
+
+        int fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (fd < 0) {
+            reasons_add(&reasons, ip.str, port, "socket", strerror(errno));
+            continue;
+        }
 
         // nonblocking BEFORE connect
         int flags = fcntl(fd, F_GETFL, 0);
         if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-            fprintf(stderr, "warning: tcp_dial (%s:%d): fcntl: %s\n", ip.str, port, strerror(errno));
+            reasons_add(&reasons, ip.str, port, "fcntl", strerror(errno));
             close(fd);
             continue;
         }
 
         int cr = connect(fd, rp->ai_addr, rp->ai_addrlen);
         if (cr < 0 && errno != EINPROGRESS) {
-            fprintf(stderr, "warning: tcp_dial (%s:%d): %s\n", ip.str, port, strerror(errno));
+            reasons_add(&reasons, ip.str, port, "connect", strerror(errno));
             close(fd);
             continue;
         }
@@ -282,12 +316,12 @@ Error tcp_dial(TcpConnection* self, const char* address, int port, int timeout_m
             } while (pr < 0 && errno == EINTR);
 
             if (pr < 0) {
-                fprintf(stderr, "warning: tcp_dial (%s:%d): poll: %s\n", ip.str, port, strerror(errno));
+                reasons_add(&reasons, ip.str, port, "poll", strerror(errno));
                 close(fd);
                 continue;
             }
             if (pr == 0) {
-                fprintf(stderr, "warning: tcp_dial (%s:%d): connect timeout after %d ms\n", ip.str, port, timeout_ms);
+                reasons_add(&reasons, ip.str, port, "connect", "timed out");
                 close(fd);
                 continue;
             }
@@ -296,12 +330,12 @@ Error tcp_dial(TcpConnection* self, const char* address, int port, int timeout_m
             int err = 0;
             socklen_t len = sizeof(err);
             if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0) {
-                fprintf(stderr, "warning: tcp_dial (%s:%d): getsockopt: %s\n", ip.str, port, strerror(errno));
+                reasons_add(&reasons, ip.str, port, "getsockopt", strerror(errno));
                 close(fd);
                 continue;
             }
             if (err != 0) {
-                fprintf(stderr, "warning: tcp_dial (%s:%d): connect: %s\n", ip.str, port, strerror(err));
+                reasons_add(&reasons, ip.str, port, "connect", strerror(err));
                 close(fd);
                 continue;
             }
@@ -316,7 +350,7 @@ Error tcp_dial(TcpConnection* self, const char* address, int port, int timeout_m
 
     freeaddrinfo(res);
 
-    return "failed to create socket";
+    return reasons_error(&reasons);
 }
 
 static
