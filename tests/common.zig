@@ -25,7 +25,7 @@ pub const SIGPIPE: c_int = 13; // same number on Linux, macOS and the BSDs
 pub const SIG_IGN: usize = 1;
 
 pub const CHUNK: usize = 512 * 1024; // UNC_CHUNK_LEN_DEFAULT, the sender's chunk_len
-pub const PORT: u16 = 10224; // UNC_PORT_DEFAULT; the tests pass it explicitly
+pub const PORT: u16 = 24242; // UNC_PORT_DEFAULT; the tests pass it explicitly
 
 // wire format: u8 kind + u32 length, little endian
 pub const HANDSHAKE: u8 = 1;

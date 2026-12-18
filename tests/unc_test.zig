@@ -515,7 +515,7 @@ fn send_usage_errors(t: *Case) anyerror!void {
     const cases = [_][]const []const u8{
         &.{},
         &.{p},
-        &.{ "127.0.0.1", "10224", p, "extra" },
+        &.{ "127.0.0.1", "24242", p, "extra" },
     };
     for (cases) |argv| {
         const s = try send(t, "", .{ .timeout_ms = 5_000, .argv = argv });
@@ -525,7 +525,7 @@ fn send_usage_errors(t: *Case) anyerror!void {
 }
 
 fn default_and_custom_ports(t: *Case) anyerror!void {
-    // recv DIRPATH [PORT] and send ADDRESS [PORT] FILEPATH: PORT defaults to 10224
+    // recv DIRPATH [PORT] and send ADDRESS [PORT] FILEPATH: PORT defaults to 24242
     const data = try t.rand(5000);
     const p = try t.writeSrc("dp.bin", data);
     {
@@ -558,7 +558,7 @@ fn recv_rejects_bad_port(t: *Case) anyerror!void {
 
 fn send_rejects_bad_port(t: *Case) anyerror!void {
     const p = try t.writeSrc("b.bin", try t.rand(10));
-    for ([_][]const u8{ "0", "-1", "65536", "99999", "abc", "10224x", "" }) |port| {
+    for ([_][]const u8{ "0", "-1", "65536", "99999", "abc", "24242x", "" }) |port| {
         const s = try send(t, "", .{ .timeout_ms = 5_000, .argv = &.{ "127.0.0.1", port, p } });
         if (s.exit.ok() or s.exit.isTimeout()) return t.fail("port \"{s}\": {s}", .{ port, s.exit.describe(t.a) });
         if (!contains(s.out, "port")) return t.fail("port \"{s}\" was not reported as a bad port: {s}", .{ port, lastLine(s.out) });
@@ -571,7 +571,7 @@ fn send_rejects_extra_arguments(t: *Case) anyerror!void {
     const b = try t.writeSrc("x2.bin", try t.rand(10));
     var r = try Receiver.start(t, t.dst, null);
     defer r.kill();
-    const s = try send(t, "", .{ .timeout_ms = 5_000, .argv = &.{ "127.0.0.1", "10224", a, b } });
+    const s = try send(t, "", .{ .timeout_ms = 5_000, .argv = &.{ "127.0.0.1", "24242", a, b } });
     r.kill();
     if (s.exit.ok()) return t.fail("unc send with two files exited 0 (sent only the first)", .{});
     if (!contains(s.out, "usage")) return t.fail("no usage line: {s}", .{tail(s.out, 200)});
@@ -603,7 +603,7 @@ fn source_shrinks_while_sending(t: *Case) anyerror!void {
     const size = 64 * CHUNK;
     const p = try t.writeSrc("shrink.bin", try t.rand(size));
     const lfd = try listenOn(t, PORT);
-    var sp = spawn(t, &.{ "send", "127.0.0.1", "10224", p }, try t.path("{s}/sender.out", .{t.root})) catch |err| {
+    var sp = spawn(t, &.{ "send", "127.0.0.1", "24242", p }, try t.path("{s}/sender.out", .{t.root})) catch |err| {
         _ = c.close(lfd);
         return err;
     };
@@ -656,7 +656,7 @@ fn file_too_large_refused_before_dial(t: *Case) anyerror!void {
 fn fakeReceiverError(t: *Case, payload: []const u8, declared: u32) !struct { exit: Exit, out: []const u8 } {
     const p = try t.writeSrc("fe.bin", try t.rand(1000));
     const lfd = try listenOn(t, PORT);
-    var sp = spawn(t, &.{ "send", "127.0.0.1", "10224", p }, try t.path("{s}/sender-{d}.out", .{ t.root, t.nextId() })) catch |err| {
+    var sp = spawn(t, &.{ "send", "127.0.0.1", "24242", p }, try t.path("{s}/sender-{d}.out", .{ t.root, t.nextId() })) catch |err| {
         _ = c.close(lfd);
         return err;
     };

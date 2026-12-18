@@ -82,7 +82,7 @@ fn one(a: Allocator, root: []const u8, label: []const u8, name: []const u8, data
 
     const send_out = try a.print("{s}/send.out", .{root});
     const t0 = nowMs();
-    const send = try spawn(a, &.{ "send", "127.0.0.1", "10224", src }, send_out);
+    const send = try spawn(a, &.{ "send", "127.0.0.1", "24242", src }, send_out);
     const send_ok = waitOk(send);
     const ms = nowMs() - t0;
     const recv_ok = waitOk(recv);
