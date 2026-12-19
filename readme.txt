@@ -1,4 +1,4 @@
-Transfer files (resumable, durable, chunked).
+Resumable, verified file transfer in one C file.
 
 unc recv [-loop] [-addr ADDRESS] [-port PORT] DIRPATH
 unc send [-addr ADDRESS] [-port PORT] FILEPATH
