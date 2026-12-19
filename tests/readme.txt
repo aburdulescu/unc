@@ -4,6 +4,7 @@ Tests for unc
                                            fuzzed directly, plus the resume model check.
                                            Cached: reruns only when unc.c or unit_check.c
                                            change; its output shows only on failure
+    zig build unit -Dunit-force            run it anyway, with its output
     zig build e2e                          unc_test.zig: end-to-end tests; always runs
     zig build e2e -- -k resume             only tests whose name contains "resume"
     zig build e2e -- --keep                keep the temp directories

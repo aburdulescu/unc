@@ -76,8 +76,9 @@ const debug_c_flags = blk: {
 
 // Four separate steps, each with its own flags after --:
 //   zig build unit                       tests/unit_check.c: parsers, names and the
-//                                        resume model, fuzzed directly; cached, so it
-//                                        reruns only when unc.c or unit_check.c change
+//                                        resume model, fuzzed directly; cached: reruns
+//                                        only when unc.c or unit_check.c change
+//   zig build unit -Dunit-force          run it anyway, with its output
 //   zig build e2e                        tests/unc_test.zig against a real unc:
 //   zig build e2e -- -k resume --keep    transfers, hostile peers, interruptions;
 //                                        always runs
@@ -96,7 +97,12 @@ fn addTests(b: *std.Build) void {
     const run_unit = std.Build.Step.Run.create(b, "run unit_check");
     run_unit.addFileArg(unit);
     setSanitizerEnv(run_unit);
-    run_unit.expectExitCode(0); // a checked, side-effect-free run is cached by zig
+    const unit_force = b.option(bool, "unit-force", "run unit even if unc.c and unit_check.c did not change, and show its output") orelse false;
+    if (unit_force) {
+        run_unit.has_side_effects = true; // never cached; output shown, a non-zero exit fails the step
+    } else {
+        run_unit.expectExitCode(0); // a checked run is cached by zig; output shown only on failure
+    }
     b.step("unit", "unit_check.c with ASan + UBSan: parsers, names, resume model").dependOn(&run_unit.step);
 
     // e2e and fuzz: Zig programs that run the same sanitized unc
