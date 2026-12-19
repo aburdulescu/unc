@@ -1,0 +1,133 @@
+# Tests on every push and pull request; a tag vX.Y also makes a draft release.
+#
+#   test     unit, e2e and fuzz (ASan + UBSan) on Linux with gcc and clang, and on macOS
+#   cross    every target in build.zig (catches header problems such as NetBSD's fchmod)
+#   dist     zig build dist, then: the single unc.c builds alone with plain cc,
+#            SHA256SUMS checks, and the binary for the runner's own system runs
+#   release  only for tags v*: checks the tag against UNC_VERSION, builds the release
+#            files and uploads them to a draft GitHub release (publish it by hand)
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: 0.17.0
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, ${{ matrix.cc }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, cc: gcc }
+          - { os: ubuntu-latest, cc: clang }
+          - { os: macos-latest, cc: cc }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: build
+        run: zig build
+      - name: unit
+        run: zig build unit -Dunit-force -Dtest-cc=${{ matrix.cc }}
+      - name: e2e
+        run: zig build e2e -Dtest-cc=${{ matrix.cc }}
+      - name: fuzz
+        run: zig build fuzz -Dtest-cc=${{ matrix.cc }}
+
+  cross:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: build every target
+        run: zig build -Dtarget=all
+
+  dist:
+    name: dist (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, bin: unc-dev-linux-x86_64, sum: sha256sum }
+          - { os: macos-latest, bin: unc-dev-macos-aarch64, sum: shasum -a 256 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: zig build dist
+        run: zig build dist
+      - name: checksums
+        working-directory: zig-out/dist
+        run: ${{ matrix.sum }} -c SHA256SUMS
+      - name: the release binary for this system runs
+        run: zig-out/dist/${{ matrix.bin }} -version
+      - name: the single unc.c builds alone with plain cc
+        run: |
+          dir=$(mktemp -d)
+          cp zig-out/dist/unc.c "$dir/"
+          cd "$dir"
+          cc -std=c99 -O2 unc.c -o unc
+          ./unc -version
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, cross, dist]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: the tag matches UNC_VERSION
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          grep -q "^#define UNC_VERSION \"$version\"$" unc.c || {
+            echo "tag $GITHUB_REF_NAME, but unc.c has: $(grep '^#define UNC_VERSION' unc.c)"
+            exit 1
+          }
+      - name: zig build dist
+        run: zig build dist -Ddist-version="${GITHUB_REF_NAME#v}"
+      - name: draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          cat > notes.md <<NOTES
+          Binaries are static on Linux. After downloading one:
+
+              chmod +x unc-$version-linux-x86_64
+              xattr -d com.apple.quarantine unc-$version-macos-aarch64   # macOS, if downloaded with a browser
+
+          Check the downloads with \`sha256sum -c SHA256SUMS\` (macOS: \`shasum -a 256 -c SHA256SUMS\`).
+
+          \`unc.c\` is the whole program in one file (xxHash included): \`cc -O2 unc.c -o unc\`.
+
+          LICENSE (MIT) covers unc; LICENSE-xxhash (BSD 2-Clause) covers the xxHash code in every binary and in unc.c.
+          NOTES
+          gh release create "$GITHUB_REF_NAME" --draft --title "unc $version" --notes-file notes.md zig-out/dist/*
