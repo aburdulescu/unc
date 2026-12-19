@@ -2155,10 +2155,7 @@ void print_usage(FILE* out)
             "      Send FILEPATH to the receiver at ADDRESS:PORT.\n"
             "      -addr ADDRESS  send to ADDRESS; default " UNC_ADDR_DEFAULT "\n"
             "      -port PORT     send to PORT; default " UNC_PORT_DEFAULT_STR "\n"
-            "\n"
-            "  unc -help\n"
-            "\n"
-            "      Show this help\n");
+            "");
 }
 
 int main(int argc, char** argv)
