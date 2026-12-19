@@ -1,10 +1,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-// zig build                                  all targets
+// zig build                                  native target, named "unc"
 // zig build -Dtarget=linux-arm               one target
 // zig build -Dtarget=linux-arm,macos-aarch64 several (comma separated)
-// zig build -Dtarget=native                  the machine you are on, named "unc"
+// zig build -Dtarget=all                     all supported targets
 // zig build -Dtarget=list                    print the target names and stop
 
 const targets = [_]std.Target.Query{
@@ -217,12 +217,12 @@ pub fn build(b: *std.Build) void {
     const selection = b.option(
         []const u8,
         "target",
-        "comma-separated targets such as linux-arm,macos-aarch64; 'native' for this machine; 'list' to show all; default: all",
+        "comma-separated targets such as linux-arm,macos-aarch64; 'native' for this machine; 'all' for all supported targets; 'list' to show all; default: native",
     );
 
-    // no -Dtarget: build everything
+    // no -Dtarget: build native
     const sel = selection orelse {
-        for (targets) |q| addExecutable(b, b.fmt("unc-{s}", .{targetName(b, q)}), q);
+        addExecutable(b, "unc", .{});
         return;
     };
 
@@ -231,10 +231,16 @@ pub fn build(b: *std.Build) void {
         return;
     }
 
+    // build all
+    if (std.mem.eql(u8, sel, "all")) {
+        for (targets) |q| addExecutable(b, b.fmt("unc-{s}", .{targetName(b, q)}), q);
+        return;
+    }
+
     var it = std.mem.tokenizeScalar(u8, sel, ',');
     while (it.next()) |want| {
         if (std.mem.eql(u8, want, "native")) {
-            addExecutable(b, "unc", .{}); // empty query = the host
+            addExecutable(b, "unc", .{});
             continue;
         }
         var found = false;
