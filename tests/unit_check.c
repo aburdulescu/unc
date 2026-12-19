@@ -94,6 +94,8 @@ static void fuzz_parsers(long iters)
             u32 chunk_len = (rn(4) == 0) ? (u32)rnd() : 1 + rn(1u << 20);
             put_le(tmp, &n, rnd(), 8);
             put_le(tmp, &n, chunk_len, 4);
+            put_le(tmp, &n, (rn(4) == 0) ? (u32)rnd() : rn(01000), 4);        /* mode */
+            put_le(tmp, &n, rnd(), 8);                                       /* mtime */
             put_le(tmp, &n, (rn(4) == 0) ? (u32)rnd() : name_len, 4);
             for (u32 i = 0; i < name_len; i++) tmp[n++] = (rn(8) == 0) ? 0 : (u8)"ab/.\\x"[rn(6)];
             if (rn(6) == 0) for (u32 k = 1 + rn(8); k > 0; k--) tmp[n++] = (u8)rnd();   /* trailing junk */
@@ -114,7 +116,8 @@ static void fuzz_parsers(long iters)
                 file_ok++;
                 assert(mf.chunk_len >= 1 && mf.chunk_len <= UNC_CHUNK_LEN_MAX);
                 assert(mf.name_len >= 1 && mf.name_len <= UNC_NAME_MAX);
-                assert(16ull + mf.name_len == n);   /* size, chunk_len, name_len, name; no trailing bytes */
+                assert(28ull + mf.name_len == n);   /* size, chunk_len, mode, mtime, name_len, name; no trailing bytes */
+                assert(mf.mode <= 0777);
                 volatile u8 sink = 0;
                 for (u32 i = 0; i < mf.name_len; i++) sink ^= (u8)mf.name[i];
                 if (filename_validate(mf.name, mf.name_len) == NULL) check_name_is_safe(mf.name, mf.name_len);

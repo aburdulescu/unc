@@ -27,6 +27,7 @@ const ERROR = common.ERROR;
 const FILE = common.FILE;
 const Exit = common.Exit;
 const Frame = common.Frame;
+const Meta = common.Meta;
 const HAVE = common.HAVE;
 const PORT = common.PORT;
 const Proc = common.Proc;
@@ -48,6 +49,7 @@ const lastLine = common.lastLine;
 const listenOn = common.listenOn;
 const mChunk = common.mChunk;
 const mFile = common.mFile;
+const mFileMeta = common.mFileMeta;
 const mHandshake = common.mHandshake;
 const mStart = common.mStart;
 const mkfifo = common.mkfifo;
@@ -920,6 +922,89 @@ fn name_is_an_existing_directory(t: *Case) anyerror!void {
 }
 
 // ---------------------------------------------------------------------------
+// mode and modification time
+
+fn expectMeta(t: *Case, name: []const u8, want: Meta) !void {
+    const got = try t.meta(try t.dstPath(name));
+    if (got.mode != want.mode or got.mtime != want.mtime)
+        return t.fail("{s}: mode {o} mtime {d}, want mode {o} mtime {d}", .{ name, got.mode, got.mtime, want.mode, want.mtime });
+}
+
+fn mode_and_mtime_kept(t: *Case) anyerror!void {
+    const cases = [_]struct { name: []const u8, size: usize, meta: Meta }{
+        .{ .name = "exec.bin", .size = 2 * CHUNK + 3, .meta = .{ .mode = 0o755, .mtime = 1_000_000_000 } },
+        .{ .name = "ro.bin", .size = 100, .meta = .{ .mode = 0o444, .mtime = 1_600_000_000 } },
+        .{ .name = "empty.bin", .size = 0, .meta = .{ .mode = 0o600, .mtime = 999_999_999 } },
+        .{ .name = "old.bin", .size = 10, .meta = .{ .mode = 0o640, .mtime = -86_400 } }, // before 1970
+    };
+    for (cases) |cs| {
+        const data = try t.rand(cs.size);
+        const p = try t.writeSrc(cs.name, data);
+        try t.setMeta(p, cs.meta.mode, cs.meta.mtime);
+        _ = try t.transferExisting(cs.name, data);
+        try expectMeta(t, cs.name, cs.meta);
+    }
+}
+
+fn identical_resend_updates_mode_and_mtime(t: *Case) anyerror!void {
+    // same content (SKIP), new mode and mtime: the receiver updates them without sending data
+    const data = try t.rand(CHUNK + 10);
+    const p = try t.writeSrc("same.bin", data);
+    try t.setMeta(p, 0o644, 1_000_000_000);
+    _ = try t.transferExisting("same.bin", data);
+    try t.setMeta(p, 0o750, 1_100_000_000);
+    const out = try t.transferExisting("same.bin", data);
+    if (!contains(out.err_s, "transfer 0.000 MiB")) return t.fail("data was sent again: {s}", .{lastLine(out.err_s)});
+    try expectMeta(t, "same.bin", .{ .mode = 0o750, .mtime = 1_100_000_000 });
+}
+
+fn update_over_read_only_file(t: *Case) anyerror!void {
+    // a read-only file on the receiver is replaced (rename over it), not refused
+    const a = try t.rand(3 * CHUNK);
+    const p = try t.writeSrc("ro2.bin", a);
+    try t.setMeta(p, 0o444, 1_000_000_000);
+    _ = try t.transferExisting("ro2.bin", a);
+    const b = try t.rand(3 * CHUNK);
+    try t.setMeta(p, 0o644, 1_000_000_000); // writable again to change it
+    try t.writeFile(p, b);
+    try t.setMeta(p, 0o444, 1_200_000_000);
+    _ = try t.transferExisting("ro2.bin", b);
+    try expectMeta(t, "ro2.bin", .{ .mode = 0o444, .mtime = 1_200_000_000 });
+}
+
+fn mode_beyond_permission_bits_refused(t: *Case) anyerror!void {
+    // setuid, setgid, sticky or anything larger never comes from the network
+    for ([_]u32{ 0o4755, 0o2755, 0o1777, 0xFFFF_FFFF }, 0..) |mode, k| {
+        const name = try t.a.print("m{d}.bin", .{k});
+        const data = try t.rand(100);
+        const e = try hostile(t, &.{ try mHandshake(t.a, .{}), try mFileMeta(t.a, data.len, CHUNK, mode, 0, name, "") }, .{
+            .chunks = &.{try mChunk(t.a, 0, data, null)},
+        });
+        try expectRejected(t, e, name);
+    }
+}
+
+fn mtime_extremes_accepted(t: *Case) anyerror!void {
+    // a time a 64-bit time_t cannot hold either must not fail the transfer (a warning at most)
+    for ([_]i64{ std.math.maxInt(i64), std.math.minInt(i64) }, 0..) |mtime, k| {
+        const name = try t.a.print("x{d}.bin", .{k});
+        const data = try t.rand(100);
+        var r = try Receiver.start(t, t.dst, null);
+        defer r.kill();
+        var cl = try Client.connect(t);
+        defer cl.close();
+        _ = cl.sendMsgs(&.{ try mHandshake(t.a, .{}), try mFileMeta(t.a, data.len, CHUNK, 0o644, mtime, name, "") });
+        if (cl.reply() != HAVE) return t.fail("no HAVE for mtime {d}", .{mtime});
+        _ = cl.sendMsgs(&.{ try mStart(t.a, 0), try mChunk(t.a, 0, data, null) });
+        const done = cl.reply();
+        cl.close();
+        const f = try r.finish(t, 20_000);
+        if (done != common.DONE or !f.exit.ok()) return t.fail("mtime {d}: receiver {s}: {s}", .{ mtime, f.exit.describe(t.a), tail(f.err, 300) });
+        try t.expectFile(name, data);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // recv -loop: one receiver, many transfers
 
 /// unc recv -loop DIR on the default port
@@ -1119,6 +1204,11 @@ const tests = [_]Test{
     T("resume/many_interruptions_then_complete", "", many_interruptions_then_complete),
     T("resume/large_file_64_mib", "", large_file_64_mib),
     T("hostile/name_is_an_existing_directory", "", name_is_an_existing_directory),
+    T("meta/mode_and_mtime_kept", "not-finished", mode_and_mtime_kept),
+    T("meta/identical_resend_updates_mode_and_mtime", "not-finished", identical_resend_updates_mode_and_mtime),
+    T("meta/update_over_read_only_file", "not-finished", update_over_read_only_file),
+    T("meta/mtime_extremes_accepted", "not-finished", mtime_extremes_accepted),
+    T("hostile/mode_beyond_permission_bits_refused", "not-finished", mode_beyond_permission_bits_refused),
     T("loop/several_transfers", "qol-serve", loop_several_transfers),
     T("loop/survives_bad_peers", "qol-serve", loop_survives_bad_peers),
     T("loop/sender_killed_then_resumes", "qol-serve", loop_sender_killed_then_resumes),

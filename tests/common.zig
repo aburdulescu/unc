@@ -447,10 +447,17 @@ pub fn mHandshake(a: Allocator, o: HandshakeOpts) ![]u8 {
     return frameOf(a, HANDSHAKE, p.items);
 }
 
+/// FILE: u64 size, u32 chunk_len, u32 mode, i64 mtime, u32 name_len, name
 pub fn mFile(a: Allocator, size: u64, chunk_len: u32, name: []const u8, pad: []const u8) ![]u8 {
+    return mFileMeta(a, size, chunk_len, 0o644, 1_000_000_000, name, pad);
+}
+
+pub fn mFileMeta(a: Allocator, size: u64, chunk_len: u32, mode: u32, mtime: i64, name: []const u8, pad: []const u8) ![]u8 {
     var p: std.ArrayList(u8) = .empty;
     try putU64(&p, a, size);
     try putU32(&p, a, chunk_len);
+    try putU32(&p, a, mode);
+    try putU64(&p, a, @bitCast(mtime));
     try putU32(&p, a, @intCast(name.len));
     try p.appendSlice(a, name); // no NUL on the wire
     try p.appendSlice(a, pad);
@@ -484,6 +491,11 @@ pub fn chunkOf(data: []const u8, i: usize) []const u8 {
 
 // ---------------------------------------------------------------------------
 // the test case: a fresh directory with src/ and dst/
+
+pub const Meta = struct { mode: u32, mtime: i64 };
+
+/// what the sender and the receiver printed
+pub const TransferOut = struct { err_s: []const u8, err_r: []const u8 };
 
 pub const Case = struct {
     a: Allocator,
@@ -555,6 +567,20 @@ pub const Case = struct {
         return true;
     }
 
+    /// sets a file's permission bits and modification time (whole seconds)
+    pub fn setMeta(t: *Case, p: []const u8, mode: u32, mtime_s: i64) !void {
+        Dir.cwd().setFilePermissions(io, p, .fromMode(@intCast(mode)), .{}) catch |err|
+            return t.fail("chmod {s}: {s}", .{ p, @errorName(err) });
+        Dir.cwd().setTimestamps(io, p, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, mtime_s) * std.time.ns_per_s } } }) catch |err|
+            return t.fail("set mtime of {s}: {s}", .{ p, @errorName(err) });
+    }
+
+    /// a file's permission bits and modification time (whole seconds)
+    pub fn meta(t: *Case, p: []const u8) !Meta {
+        const st = Dir.cwd().statFile(io, p, .{}) catch |err| return t.fail("stat {s}: {s}", .{ p, @errorName(err) });
+        return .{ .mode = @intCast(st.permissions.toMode() & 0o777), .mtime = st.mtime.toSeconds() };
+    }
+
     pub fn writeSrc(t: *Case, name: []const u8, data: []const u8) ![:0]u8 {
         const p = try t.path("{s}/{s}", .{ t.src, name });
         try t.writeFile(p, data);
@@ -562,8 +588,14 @@ pub const Case = struct {
     }
 
     /// writes src/NAME, runs receiver + sender, checks dst/NAME; returns both outputs
-    pub fn transfer(t: *Case, name: []const u8, data: []const u8) !struct { err_s: []const u8, err_r: []const u8 } {
-        const p = try t.writeSrc(name, data);
+    pub fn transfer(t: *Case, name: []const u8, data: []const u8) !TransferOut {
+        _ = try t.writeSrc(name, data);
+        return t.transferExisting(name, data);
+    }
+
+    /// like transfer, for a src/NAME that is already there (its mode and mtime untouched)
+    pub fn transferExisting(t: *Case, name: []const u8, data: []const u8) !TransferOut {
+        const p = try t.path("{s}/{s}", .{ t.src, name });
         var r = try Receiver.start(t, t.dst, null);
         defer r.kill();
         const s = try send(t, p, .{});

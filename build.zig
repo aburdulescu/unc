@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 // zig build -Dtarget=linux-arm,macos-aarch64 several (comma separated)
 // zig build -Dtarget=all                     all supported targets
 // zig build -Dtarget=list                    print the target names and stop
+// zig build dist -Ddist-version=1.0           a release in zig-out/dist (see addDist)
 
 const targets = [_]std.Target.Query{
     // linux
@@ -178,6 +179,92 @@ fn setSanitizerEnv(run: *std.Build.Step.Run) void {
     run.setEnvironmentVariable("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1");
 }
 
+// The release, in zig-out/dist:
+//   unc.c                    one file: unc.c with xxhash.h pasted in; builds with cc alone
+//   unc-VERSION-OS-ARCH      ReleaseSafe binaries for dist_targets, statically linked on Linux
+//   LICENSE, LICENSE-xxhash  unc's MIT license and xxHash's BSD license (needed with binaries)
+//   readme.txt
+//   SHA256SUMS               check with: sha256sum -c SHA256SUMS (or shasum -a 256 -c)
+// The single unc.c is also compiled on its own (with every warning flag) as a check.
+const dist_targets = [_]std.Target.Query{
+    .{ .os_tag = .linux, .cpu_arch = .x86_64, .abi = .musl },
+    .{ .os_tag = .linux, .cpu_arch = .aarch64, .abi = .musl },
+    .{ .os_tag = .linux, .cpu_arch = .arm, .abi = .musleabihf },
+    .{ .os_tag = .macos, .cpu_arch = .x86_64, .abi = .none },
+    .{ .os_tag = .macos, .cpu_arch = .aarch64, .abi = .none },
+};
+
+fn addDist(b: *std.Build) void {
+    const version = b.option([]const u8, "dist-version", "version in the release file names (default: dev)") orelse "dev";
+    const dist = b.step("dist", "release files in zig-out/dist: one-file unc.c, binaries, licenses, SHA256SUMS");
+    const dir: std.Build.InstallDir = .{ .custom = "dist" };
+
+    const tool = b.addExecutable(.{
+        .name = "dist",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/dist.zig"),
+            .target = b.graph.host,
+            .optimize = .safe,
+        }),
+    });
+
+    // SHA256SUMS over everything below, by release name
+    const sums = b.addRunArtifact(tool);
+    sums.addArg("sums");
+    const sums_out = sums.addOutputFileArg("SHA256SUMS");
+
+    // one-file unc.c
+    const amalgamate = b.addRunArtifact(tool);
+    amalgamate.addArg("amalgamate");
+    amalgamate.addFileArg(b.path("unc.c"));
+    amalgamate.addFileArg(b.path("xxhash.h"));
+    const single = amalgamate.addOutputFileArg("unc.c");
+    dist.dependOn(&b.addInstallFileWithDir(single, dir, "unc.c").step);
+    sums.addPrefixedFileArg("unc.c=", single);
+
+    // check: it builds alone, from a directory without xxhash.h
+    const check = b.addExecutable(.{
+        .name = "unc-single-file-check",
+        .root_module = b.createModule(.{ .target = b.graph.host, .optimize = .safe, .link_libc = true }),
+    });
+    check.root_module.addCSourceFile(.{ .file = single, .flags = &c_flags });
+    dist.dependOn(&check.step);
+
+    // licenses and readme
+    const license_xxhash = b.addRunArtifact(tool);
+    license_xxhash.addArg("license");
+    license_xxhash.addFileArg(b.path("xxhash.h"));
+    const license_xxhash_out = license_xxhash.addOutputFileArg("LICENSE-xxhash");
+    dist.dependOn(&b.addInstallFileWithDir(license_xxhash_out, dir, "LICENSE-xxhash").step);
+    sums.addPrefixedFileArg("LICENSE-xxhash=", license_xxhash_out);
+    for ([_][]const u8{ "LICENSE", "readme.txt" }) |name| {
+        dist.dependOn(&b.addInstallFileWithDir(b.path(name), dir, name).step);
+        sums.addPrefixedFileArg(b.fmt("{s}=", .{name}), b.path(name));
+    }
+
+    // binaries
+    for (dist_targets) |q| {
+        const name = b.fmt("unc-{s}-{s}", .{ version, targetName(b, q) });
+        const exe = b.addExecutable(.{
+            .name = "unc",
+            .root_module = b.createModule(.{
+                .target = b.resolveTargetQuery(q),
+                .optimize = .safe,
+                .link_libc = true,
+                .strip = true,
+            }),
+        });
+        exe.root_module.addCSourceFile(.{ .file = b.path("unc.c"), .flags = &c_flags });
+        dist.dependOn(&b.addInstallArtifact(exe, .{
+            .dest_dir = .{ .override = dir },
+            .dest_sub_path = name,
+        }).step);
+        sums.addPrefixedFileArg(b.fmt("{s}=", .{name}), exe.getEmittedBin());
+    }
+
+    dist.dependOn(&b.addInstallFileWithDir(sums_out, dir, "SHA256SUMS").step);
+}
+
 // "linux-arm", "macos-aarch64", ...: the same names as the output files without "unc-"
 fn targetName(b: *std.Build, q: std.Target.Query) []const u8 {
     return b.fmt("{s}-{s}", .{ @tagName(q.os_tag.?), @tagName(q.cpu_arch.?) });
@@ -213,6 +300,7 @@ pub fn build(b: *std.Build) void {
     }
 
     addTests(b);
+    addDist(b);
 
     const selection = b.option(
         []const u8,

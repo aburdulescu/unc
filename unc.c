@@ -213,7 +213,11 @@ Error tcp_listen(TcpListener* self, const char* address, int port)
 
     struct addrinfo* res = NULL;
     int rc = getaddrinfo(address, port_str, &hints, &res);
-    if (rc != 0) return gai_strerror(rc);
+    if (rc != 0) {
+        Reasons reasons = {0};
+        reasons_add(&reasons, address, port, "resolve", gai_strerror(rc));
+        return reasons_error(&reasons);
+    }
 
     Reasons reasons = {0};
     for (struct addrinfo* rp = res; rp != NULL; rp = rp->ai_next) {
@@ -298,7 +302,11 @@ Error tcp_dial(TcpConnection* self, const char* address, int port, int timeout_m
 
     struct addrinfo* res = NULL;
     int rc = getaddrinfo(address, port_str, &hints, &res);
-    if (rc != 0) return gai_strerror(rc);
+    if (rc != 0) {
+        Reasons reasons = {0};
+        reasons_add(&reasons, address, port, "resolve", gai_strerror(rc));
+        return reasons_error(&reasons);
+    }
 
     Reasons reasons = {0};
     for (struct addrinfo* rp = res; rp != NULL; rp = rp->ai_next) {
@@ -647,6 +655,8 @@ typedef struct MsgHandshake {
 typedef struct MsgFile {
     u64 size;
     u32 chunk_len;
+    u32 mode;   // permission bits, at most 0777
+    i64 mtime;  // modification time, seconds since the epoch
     u32 name_len;
     char* name;
 } MsgFile;
@@ -712,7 +722,7 @@ Error msg_handshake_deserialize(MsgHandshake* self, Buffer b)
 static
 u32 msg_file_len(u32 name_len)
 {
-    return sizeof(u64) + sizeof(u32) + sizeof(u32) + sizeof(char) * name_len;
+    return sizeof(u64) + sizeof(u32) + sizeof(u32) + sizeof(i64) + sizeof(u32) + sizeof(char) * name_len;
 }
 
 static
@@ -720,6 +730,8 @@ void msg_file_serialize(MsgFile self, Buffer* b)
 {
     buffer_u64_put(b, self.size);
     buffer_u32_put(b, self.chunk_len);
+    buffer_u32_put(b, self.mode);
+    buffer_u64_put(b, (u64)self.mtime);
     buffer_u32_put(b, self.name_len);
     buffer_put(b, (u8*)self.name, self.name_len);
 }
@@ -732,6 +744,11 @@ Error msg_file_deserialize(MsgFile* self, Buffer b)
 
     self->chunk_len = buffer_u32_get(&b);
     if (self->chunk_len == 0 || self->chunk_len > UNC_CHUNK_LEN_MAX) return "bad chunk_len";
+
+    self->mode = buffer_u32_get(&b);
+    if (self->mode > 0777) return "bad mode"; // no setuid, setgid or sticky bits from the network
+
+    self->mtime = (i64)buffer_u64_get(&b);
 
     self->name_len = buffer_u32_get(&b);
     if (self->name_len == 0 || self->name_len > UNC_NAME_MAX) return "bad name_len";
@@ -1183,13 +1200,40 @@ Error open_and_hash(int dir_fd, const char* filename, u8* chunk, u32 chunk_len, 
     return NULL;
 }
 
+// gives the file the sender's permissions and modification time. A failure is a
+// warning, not a failed transfer: some filesystems (FAT on a board) have no
+// permissions, and a 32-bit time_t cannot hold every time.
 static
-Error file_sync(int base_dir_fd, int file_fd, u64 size, const char* src_name, const char* dst_name)
+void file_meta_apply(int fd, u32 mode, i64 mtime)
 {
-    if (ftruncate(file_fd, (off_t)size) == -1) {
+    if (fchmod(fd, (mode_t)mode) == -1) {
+        fprintf(stderr, "warning: fchmod: %s\n", strerror(errno));
+    }
+
+    const time_t t = (time_t)mtime;
+    if ((i64)t != mtime) {
+        fprintf(stderr, "warning: modification time %" PRId64 " does not fit time_t, not set\n", mtime);
+        return;
+    }
+    const struct timespec times[2] = {
+        { .tv_sec = 0, .tv_nsec = UTIME_OMIT }, // access time: leave it
+        { .tv_sec = t, .tv_nsec = 0 },          // modification time
+    };
+    if (futimens(fd, times) == -1) {
+        fprintf(stderr, "warning: futimens: %s\n", strerror(errno));
+    }
+}
+
+// truncates to the final size, applies mode and mtime (after ftruncate, which can
+// change the mtime), makes the data durable and renames src_name to dst_name
+static
+Error file_sync(int base_dir_fd, int file_fd, const MsgFile* file, const char* src_name, const char* dst_name)
+{
+    if (ftruncate(file_fd, (off_t)file->size) == -1) {
         fprintf(stderr, "error: ftruncate: %s\n", strerror(errno));
         return error_from_errno(errno);
     }
+    file_meta_apply(file_fd, file->mode, file->mtime);
     if (fsync(file_fd) == -1) {
         fprintf(stderr, "error: fsync: %s\n", strerror(errno));
         return error_from_errno(errno);
@@ -1317,7 +1361,7 @@ int cmd_recv(char** args, int args_len)
     {
         Error err = tcp_listen(&listener, address, port);
         if (err != NULL) {
-            fprintf(stderr, "error: tcp_listen (%s:%d): %s\n", address, port, err);
+            fprintf(stderr, "error: tcp_listen: %s\n", err);
             close(fd_dir);
             return 1;
         }
@@ -1554,6 +1598,17 @@ int recv_conn(TcpConnection conn, IpString conn_addr, int fd_dir, RecvBuffers* b
                         fprintf(stderr, "error: %s\n", err);
                         goto fail;
                     }
+
+                    // same content: bring mode and mtime up to date
+                    int fd = openat(fd_dir, filename_full, O_RDONLY | O_NOFOLLOW);
+                    if (fd == -1) {
+                        fprintf(stderr, "warning: open(full): %s, mode and modification time not set\n", strerror(errno));
+                    } else {
+                        file_meta_apply(fd, msg_file.mode, msg_file.mtime);
+                        if (fsync(fd) == -1) fprintf(stderr, "warning: fsync(full): %s\n", strerror(errno));
+                        close(fd);
+                    }
+
                     err = send_msg(conn, MSG_KIND_DONE);
                     if (err != NULL) {
                         fprintf(stderr, "error: send_msg_done: %s\n", err);
@@ -1575,7 +1630,7 @@ int recv_conn(TcpConnection conn, IpString conn_addr, int fd_dir, RecvBuffers* b
                         fprintf(stderr, "error: open(part): %s\n", strerror(errno));
                         goto fail;
                     }
-                    err = file_sync(fd_dir, fd, msg_file.size, filename_part, filename_full);
+                    err = file_sync(fd_dir, fd, &msg_file, filename_part, filename_full);
                     close(fd);
                     if (err != NULL) goto fail;
 
@@ -1600,7 +1655,7 @@ int recv_conn(TcpConnection conn, IpString conn_addr, int fd_dir, RecvBuffers* b
                         fprintf(stderr, "error: open: %s\n", strerror(errno));
                         goto fail;
                     }
-                    err = file_sync(fd_dir, fd, msg_file.size, filename_part, filename_full);
+                    err = file_sync(fd_dir, fd, &msg_file, filename_part, filename_full);
                     close(fd);
                     if (err != NULL) goto fail;
 
@@ -1761,7 +1816,7 @@ int recv_conn(TcpConnection conn, IpString conn_addr, int fd_dir, RecvBuffers* b
                 }
                 if (err != NULL) goto fail;
 
-                err = file_sync(fd_dir, fd_file, msg_file.size, filename_part, filename_full);
+                err = file_sync(fd_dir, fd_file, &msg_file, filename_part, filename_full);
                 if (err != NULL) {
                     fprintf(stderr, "error: file_sync: %s\n", err);
                     goto fail;
@@ -1862,6 +1917,8 @@ int cmd_send(char** args, int args_len)
 
     int file_fd = -1;
     u64 file_size = 0;
+    u32 file_mode = 0;
+    i64 file_mtime = 0;
     TcpConnection conn = {.fd = -1};
 
     // open the file
@@ -1884,6 +1941,8 @@ int cmd_send(char** args, int args_len)
         }
 
         file_size = (u64)st.st_size;
+        file_mode = (u32)(st.st_mode & 0777);
+        file_mtime = (i64)st.st_mtime;
     }
 
     const u64 num_chunks = file_size / chunk_len + (file_size % chunk_len != 0);
@@ -1938,6 +1997,8 @@ int cmd_send(char** args, int args_len)
         const MsgFile msg = {
             .size = file_size,
             .chunk_len = chunk_len,
+            .mode = file_mode,
+            .mtime = file_mtime,
             .name_len = name_len,
             .name = name,
         };

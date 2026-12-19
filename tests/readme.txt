@@ -44,8 +44,10 @@ Files
                 client that speaks the wire format directly to send things the
                 real sender never would, fake receivers that answer the real
                 sender with hostile replies, interruptions (receiver
-                killed, frames cut in half, repeated resumes), the flags in
-                any order, and recv -loop: several transfers, bad peers in
+                killed, frames cut in half, repeated resumes), mode and
+                modification time (kept, updated on an identical resend,
+                setuid and friends refused), the flags in any order, and
+                recv -loop: several transfers, bad peers in
                 between, a killed sender resumed, 300 connections in a row.
   unit_check.c  includes ../unc.c with main renamed and checks the internal
                 functions: fuzzes every deserializer and filename_validate, and
