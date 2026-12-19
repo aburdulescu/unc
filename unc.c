@@ -74,6 +74,7 @@ typedef int64_t  i64;
 
 #define UNC_PART_SUFFIX ".part"
 #define UNC_PORT_DEFAULT_STR "24242"
+#define UNC_ADDR_DEFAULT "127.0.0.1"
 
 enum {
     UNC_NAME_MAX = 255,
@@ -1241,7 +1242,7 @@ int cmd_recv(char** args, int args_len)
 {
     bool loop = false;
     int port = UNC_PORT_DEFAULT;
-    const char* address = "127.0.0.1";
+    const char* address = UNC_ADDR_DEFAULT;
 
     char* args_pos[1] = {0};
     u32 args_pos_len = 0;
@@ -1286,7 +1287,7 @@ int cmd_recv(char** args, int args_len)
     }
 
     if (args_pos_len != 1) {
-        fprintf(stderr, "usage: unc recv [-loop] [-addr ADDRESS] [-port PORT] DIRPATH\n");
+        fprintf(stderr, "usage: unc recv [-addr ADDRESS] [-port PORT] DIRPATH [-loop]\n");
         return 1;
     }
     const char* files_dir = args_pos[0];
@@ -1811,7 +1812,7 @@ static
 int cmd_send(char** args, int args_len)
 {
     int port = UNC_PORT_DEFAULT;
-    const char* address = "127.0.0.1";
+    const char* address = UNC_ADDR_DEFAULT;
 
     char* args_pos[1] = {0};
     u32 args_pos_len = 0;
@@ -2081,17 +2082,17 @@ void print_usage(FILE* out)
 {
     fprintf(out,
             "usage:\n"
-            "  unc recv [-loop] [-addr ADDRESS] [-port PORT] DIRPATH\n"
+            "  unc recv [-addr ADDRESS] [-port PORT] DIRPATH [-loop]\n"
             "\n"
             "      Receive one file into DIRPATH.\n"
             "      -loop          keep receiving, one sender at a time, until stopped\n"
-            "      -addr ADDRESS  use ADDRESS to listen on; default 127.0.0.1\n"
+            "      -addr ADDRESS  use ADDRESS to listen on; default " UNC_ADDR_DEFAULT "\n"
             "      -port PORT     use PORT to listen on; default " UNC_PORT_DEFAULT_STR "\n"
             "\n"
             "  unc send [-addr ADDRESS] [-port PORT] FILEPATH\n"
             "\n"
             "      Send FILEPATH to the receiver at ADDRESS:PORT.\n"
-            "      -addr ADDRESS  send to ADDRESS; default 127.0.0.1\n"
+            "      -addr ADDRESS  send to ADDRESS; default " UNC_ADDR_DEFAULT "\n"
             "      -port PORT     send to PORT; default " UNC_PORT_DEFAULT_STR "\n"
             "\n"
             "  unc -help\n"

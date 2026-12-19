@@ -1,6 +1,6 @@
 Resumable, verified file transfer in one C file.
 
-unc recv [-loop] [-addr ADDRESS] [-port PORT] DIRPATH
+unc recv [-addr ADDRESS] [-port PORT] DIRPATH [-loop]
 unc send [-addr ADDRESS] [-port PORT] FILEPATH
 
 On both sides, ADDRESS defaults to 127.0.0.1 and PORT to 24242.
