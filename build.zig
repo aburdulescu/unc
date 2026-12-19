@@ -115,7 +115,7 @@ fn addTests(b: *std.Build) void {
     // bench: the same flags as the release targets
     const unc_fast = b.addExecutable(.{
         .name = "unc-bench",
-        .root_module = b.createModule(.{ .target = host, .optimize = .fast, .link_libc = true }),
+        .root_module = b.createModule(.{ .target = host, .optimize = .safe, .link_libc = true }),
     });
     unc_fast.root_module.addCSourceFile(.{ .file = b.path("unc.c"), .flags = &c_flags });
     const bench = b.addExecutable(.{
@@ -123,7 +123,7 @@ fn addTests(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/unc_bench.zig"),
             .target = host,
-            .optimize = .fast,
+            .optimize = .safe,
             .link_libc = true,
         }),
     });
@@ -188,7 +188,7 @@ fn addExecutable(b: *std.Build, name: []const u8, target_query: std.Target.Query
         .name = name,
         .root_module = b.createModule(.{
             .target = b.resolveTargetQuery(target_query),
-            .optimize = .fast,
+            .optimize = .safe,
             .link_libc = true,
             .strip = true,
         }),
