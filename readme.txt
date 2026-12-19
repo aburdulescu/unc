@@ -1,7 +1,9 @@
 Transfer files (resumable, durable, chunked).
 
-unc recv DIRPATH [PORT]
-unc send ADDRESS [PORT] FILEPATH
+unc recv [-loop] [-addr ADDRESS] [-port PORT] DIRPATH
+unc send [-addr ADDRESS] [-port PORT] FILEPATH
+
+On both sides, ADDRESS defaults to 127.0.0.1 and PORT to 24242.
 
 Build:
 

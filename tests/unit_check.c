@@ -131,7 +131,7 @@ static void fuzz_parsers(long iters)
             }
             free(m.hashes);
         }
-        { MsgHandshake m = {0}; if (msg_handshake_deserialize(&m, (Buffer){ .ptr = h, .len = n }) == NULL) assert(n == 8); }
+        { MsgHandshake m = {0}; if (msg_handshake_deserialize(&m, (Buffer){ .ptr = h, .len = n }) == NULL) assert(n == MSG_HANDSHAKE_LEN); }
         { MsgStart m = {0};     if (msg_start_deserialize(&m, (Buffer){ .ptr = h, .len = n }) == NULL) assert(n >= 8); }
         { MsgHeader m = {0};    if (msg_header_deserialize(&m, (Buffer){ .ptr = h, .len = n }) == NULL) assert(n == 5); }
         {

@@ -73,6 +73,7 @@ typedef int64_t  i64;
 #define unc_static_assert(cond) typedef char UNC_CAT(unc_static_assert_, __LINE__)[(cond) ? 1 : -1]
 
 #define UNC_PART_SUFFIX ".part"
+#define UNC_PORT_DEFAULT_STR "24242"
 
 enum {
     UNC_NAME_MAX = 255,
@@ -261,8 +262,16 @@ Error tcp_accept(TcpListener self, TcpConnection* conn, IpString* peer)
     struct sockaddr_storage addr = {0};
     socklen_t addr_len = sizeof(addr);
 
-    int fd = accept(self.fd, (struct sockaddr*)&addr, &addr_len);
-    if (fd == -1) return error_from_errno(errno);
+    int fd = -1;
+    for (;;) {
+        fd = accept(self.fd, (struct sockaddr*)&addr, &addr_len);
+        if (fd != -1) break;
+        if (errno == EINTR || errno == ECONNABORTED) { // interrupted, or the client gave up before we accepted
+            addr_len = sizeof(addr);
+            continue;
+        }
+        return error_from_errno(errno);
+    }
 
     conn->fd = fd;
 
@@ -632,7 +641,6 @@ typedef struct MsgError {
 
 typedef struct MsgHandshake {
     u32 version;
-    u32 num_files;
 } MsgHandshake;
 
 typedef struct MsgFile {
@@ -660,14 +668,14 @@ typedef struct MsgHave {
 
 enum {
     MSG_HEADER_LEN = sizeof(u8) + sizeof(u32),
-    MSG_HANDSHAKE_LEN = sizeof(u32) + sizeof(u32),
+    MSG_HANDSHAKE_LEN = sizeof(u32),
     MSG_START_LEN = sizeof(u64),
     MSG_CHUNK_PREFIX_LEN = sizeof(u64) + sizeof(u64) + sizeof(u32), // index, hash, len; the data follows
 };
 
 // the wire format: a changed field type must be a deliberate edit, not a silent one
 unc_static_assert(MSG_HEADER_LEN == 5);
-unc_static_assert(MSG_HANDSHAKE_LEN == 8);
+unc_static_assert(MSG_HANDSHAKE_LEN == 4);
 unc_static_assert(MSG_START_LEN == 8);
 unc_static_assert(MSG_CHUNK_PREFIX_LEN == 20);
 unc_static_assert((u64)UNC_CHUNK_LEN_MAX + MSG_CHUNK_PREFIX_LEN <= UNC_MSG_LEN_MAX); // the largest chunk frame fits
@@ -691,14 +699,12 @@ static
 void msg_handshake_serialize(MsgHandshake self, Buffer* b)
 {
     buffer_u32_put(b, self.version);
-    buffer_u32_put(b, self.num_files);
 }
 
 static
 Error msg_handshake_deserialize(MsgHandshake* self, Buffer b)
 {
     self->version = buffer_u32_get(&b);
-    self->num_files = buffer_u32_get(&b);
     return buffer_done(b);
 }
 
@@ -1208,35 +1214,84 @@ int parse_port(const char* s)
     return (int)v;
 }
 
+// Buffers the receiver reuses from one connection to the next (-loop), so a
+// long-running receiver does not grow by a chunk buffer per transfer.
+typedef struct RecvBuffers {
+    u8* chunk;          // file data: hashing an existing file, copying kept chunks
+    u32 chunk_cap;
+    u8* msg_chunk;      // one CHUNK frame
+    u32 msg_chunk_cap;
+    Hashes hashes;      // the HAVE list
+} RecvBuffers;
+
+// grows *ptr to at least len bytes, keeping its contents
+static
+u8* bytes_reserve(u8* ptr, u32* cap, u32 len)
+{
+    if (len <= *cap) return ptr;
+    *cap = len;
+    return unc_realloc(ptr, len);
+}
+
+static
+int recv_conn(TcpConnection conn, IpString conn_addr, int fd_dir, RecvBuffers* bufs);
+
 static
 int cmd_recv(char** args, int args_len)
 {
-    // unc recv DIRPATH [PORT]
-    if (args_len != 1 && args_len != 2) {
-        fprintf(stderr, "usage: unc recv DIRPATH [PORT]\n");
+    bool loop = false;
+    int port = UNC_PORT_DEFAULT;
+    const char* address = "127.0.0.1";
+
+    char* args_pos[1] = {0};
+    u32 args_pos_len = 0;
+
+    for (int i = 0; i < args_len; i += 1) {
+        if (strcmp(args[i], "-loop") == 0) {
+            loop = true;
+            continue;
+        }
+
+        if (strcmp(args[i], "-port") == 0) {
+            if (i+1 == args_len) {
+                fprintf(stderr, "error: -port needs a value\n");
+                return 1;
+            }
+            i += 1;
+            port = parse_port(args[i]);
+            if (port == -1) {
+                fprintf(stderr, "error: invalid port\n");
+                return 1;
+            }
+            continue;
+        }
+
+        if (strcmp(args[i], "-addr") == 0) {
+            if (i+1 == args_len) {
+                fprintf(stderr, "error: -addr needs a value\n");
+                return 1;
+            }
+            i += 1;
+            address = args[i];
+            continue;
+        }
+
+        if (args_pos_len == 1) {
+            args_pos_len = 2; // too many
+            break;
+        }
+
+        args_pos[args_pos_len] = args[i];
+        args_pos_len += 1;
+    }
+
+    if (args_pos_len != 1) {
+        fprintf(stderr, "usage: unc recv [-loop] [-addr ADDRESS] [-port PORT] DIRPATH\n");
         return 1;
     }
-    const char* files_dir = args[0];
+    const char* files_dir = args_pos[0];
 
-    const char* address = "0.0.0.0";
-    int port = UNC_PORT_DEFAULT;
-    if (args_len == 2) {
-        port = parse_port(args[1]);
-        if (port == -1) {
-            fprintf(stderr, "error: invalid port\n");
-            return 1;
-        }
-    }
-
-    int fd_dir = -1;
-    int fd_file = -1;
-
-    TcpConnection conn = {.fd = -1};
-    IpString conn_addr = {0};
-
-    // === INIT BEGIN ===
-
-    fd_dir = open(files_dir, O_RDONLY | O_DIRECTORY);
+    int fd_dir = open(files_dir, O_RDONLY | O_DIRECTORY);
     if (fd_dir == -1) {
         fprintf(stderr, "error: open(dir): %s\n", strerror(errno));
         return 1;
@@ -1257,30 +1312,54 @@ int cmd_recv(char** args, int args_len)
         }
     }
 
-    // wait for connection
+    TcpListener listener = {.fd = -1};
     {
-        TcpListener listener = {.fd = -1};
-
         Error err = tcp_listen(&listener, address, port);
         if (err != NULL) {
-            fprintf(stderr, "error: tcp_listen: %s\n", err);
+            fprintf(stderr, "error: tcp_listen (%s:%d): %s\n", address, port, err);
             close(fd_dir);
             return 1;
         }
-
-        fprintf(stderr, "listening on %s:%d\n", address, port);
-
-        err = tcp_accept(listener, &conn, &conn_addr);
-        if (err != NULL) {
-            fprintf(stderr, "error: tcp_accept: %s\n", err);
-            close(listener.fd);
-            close(fd_dir);
-            return 1;
-        }
-        close(listener.fd);
     }
 
-    // === INIT END ===
+    fprintf(stderr, "listening on %s:%d\n", address, port);
+
+    // one connection at a time; with -loop, until killed, whatever each transfer's outcome
+    RecvBuffers bufs = { .hashes = hashes_init(42) }; // some random initial capacity
+    int rc = 0;
+    for (;;) {
+        TcpConnection conn = {.fd = -1};
+        IpString conn_addr = {0};
+        Error err = tcp_accept(listener, &conn, &conn_addr);
+        if (err != NULL) {
+            fprintf(stderr, "error: tcp_accept: %s\n", err);
+            rc = 1;
+            break;
+        }
+        if (!loop) {
+            // a second sender gets "connection refused" at once instead of waiting
+            close(listener.fd);
+            listener.fd = -1;
+        }
+
+        rc = recv_conn(conn, conn_addr, fd_dir, &bufs);
+        close(conn.fd);
+
+        if (!loop) break;
+    }
+
+    if (listener.fd != -1) close(listener.fd);
+    close(fd_dir);
+
+    return rc;
+}
+
+// one transfer on an accepted connection; on failure it tells the sender why (ERROR).
+// The caller closes conn; fd_dir stays open.
+static
+int recv_conn(TcpConnection conn, IpString conn_addr, int fd_dir, RecvBuffers* bufs)
+{
+    int fd_file = -1;
 
     Error err = NULL;
 
@@ -1315,19 +1394,6 @@ int cmd_recv(char** args, int args_len)
             fprintf(stderr, "error: %s: have %" PRIu32 ", want %d\n", err, msg.version, UNC_PROTOCOL_VERSION);
             goto fail;
         }
-
-        if (msg.num_files == 0) {
-            err = "num_files cannot be zero";
-            fprintf(stderr, "error: %s\n", err);
-            goto fail;
-        }
-
-        // TODO: remove when multi-file support is added
-        if (msg.num_files != 1) {
-            err = "multi-file not supported";
-            fprintf(stderr, "error: cannot handle more than one file, got num_files=%" PRIu32 "\n", msg.num_files);
-            goto fail;
-        }
     }
 
     i64 t0 = time_now();
@@ -1338,7 +1404,7 @@ int cmd_recv(char** args, int args_len)
     {
         {
             Buffer payload = {0};
-            err = recv_msg(conn, MSG_KIND_FILE, UNC_MSG_LEN_MAX, NULL, &payload);
+            err = recv_msg(conn, MSG_KIND_FILE, msg_file_len(UNC_NAME_MAX), NULL, &payload);
             if (err != NULL) {
                 fprintf(stderr, "error: recv(file): %s\n", err);
                 goto fail;
@@ -1368,7 +1434,8 @@ int cmd_recv(char** args, int args_len)
             goto fail;
         }
 
-        u8* chunk = unc_malloc(msg_file.chunk_len);
+        bufs->chunk = bytes_reserve(bufs->chunk, &bufs->chunk_cap, msg_file.chunk_len);
+        u8* chunk = bufs->chunk;
 
         const char* filename_full = msg_file.name;
 
@@ -1386,7 +1453,8 @@ int cmd_recv(char** args, int args_len)
         // use part if exists -> otherwise, use full if exists -> otherwise, transfer from scratch
 
         // gather hashes
-        Hashes hashes = hashes_init(42); // some random initial capacity
+        Hashes* hashes = &bufs->hashes;
+        hashes->len = 0;
 
         enum CandidateKind {
             CANDIDATE_KIND_NONE,
@@ -1427,7 +1495,7 @@ int cmd_recv(char** args, int args_len)
                     fprintf(stderr, "error: %s exists and is not a regular file\n", filename_full);
                     goto fail;
                 }
-                err = open_and_hash(fd_dir, filename_full, chunk, msg_file.chunk_len, num_chunks + 1, &hashes);
+                err = open_and_hash(fd_dir, filename_full, chunk, msg_file.chunk_len, num_chunks + 1, hashes);
                 if (err != NULL) {
                     fprintf(stderr, "error: open_and_hash(full): %s\n", err);
                     goto fail;
@@ -1442,7 +1510,7 @@ int cmd_recv(char** args, int args_len)
                 fprintf(stderr, "error: %s exists and is not a regular file\n", filename_part);
                 goto fail;
             }
-            err = open_and_hash(fd_dir, filename_part, chunk, msg_file.chunk_len, num_chunks + 1, &hashes);
+            err = open_and_hash(fd_dir, filename_part, chunk, msg_file.chunk_len, num_chunks + 1, hashes);
             if (err != NULL) {
                 fprintf(stderr, "error: open_and_hash(part): %s\n", err);
                 goto fail;
@@ -1452,7 +1520,7 @@ int cmd_recv(char** args, int args_len)
         }
 
         // send HAVE
-        err = send_msg_have(conn, (MsgHave){.hashes_len = hashes.len, .hashes = hashes.ptr});
+        err = send_msg_have(conn, (MsgHave){.hashes_len = hashes->len, .hashes = hashes->ptr});
         if (err != NULL) {
             fprintf(stderr, "error: send_msg_have: %s\n", err);
             goto fail;
@@ -1546,7 +1614,13 @@ int cmd_recv(char** args, int args_len)
             } break;
 
             case MSG_KIND_START: {
-                Buffer msg_buf = { .len = header.msg_len, .ptr = unc_malloc(header.msg_len) };
+                if (header.msg_len != MSG_START_LEN) {
+                    err = "bad START length";
+                    fprintf(stderr, "error: %s: %" PRIu32 "\n", err, header.msg_len);
+                    goto fail;
+                }
+                u8 start_buf[MSG_START_LEN];
+                Buffer msg_buf = { .len = MSG_START_LEN, .ptr = start_buf };
 
                 err = tcp_recv_all(conn.fd, msg_buf.ptr, msg_buf.len);
                 if (err != NULL) {
@@ -1561,9 +1635,9 @@ int cmd_recv(char** args, int args_len)
                     goto fail;
                 }
 
-                if (msg_start.index > hashes.len) {
+                if (msg_start.index > hashes->len) {
                     err = "invalid index, bigger than hashes";
-                    fprintf(stderr, "error: index %" PRIu64 " is bigger than hashes len %" PRIu32 "\n", msg_start.index, hashes.len);
+                    fprintf(stderr, "error: index %" PRIu64 " is bigger than hashes len %" PRIu32 "\n", msg_start.index, hashes->len);
                     goto fail;
                 }
                 if (msg_start.index > num_chunks) {
@@ -1633,7 +1707,8 @@ int cmd_recv(char** args, int args_len)
                 }
 
                 const u32 msg_chunk_buf_len = msg_chunk_len(msg_file.chunk_len);
-                u8* msg_chunk_buf_ptr = unc_malloc(msg_chunk_buf_len);
+                bufs->msg_chunk = bytes_reserve(bufs->msg_chunk, &bufs->msg_chunk_cap, msg_chunk_buf_len);
+                u8* msg_chunk_buf_ptr = bufs->msg_chunk;
                 Buffer msg_chunk_buf = {.len = msg_chunk_buf_len, .ptr = msg_chunk_buf_ptr };
 
                 err = NULL;
@@ -1719,8 +1794,6 @@ int cmd_recv(char** args, int args_len)
 
     // cleanup
     if (fd_file != -1) close(fd_file);
-    if (fd_dir != -1) close(fd_dir);
-    if (conn.fd != -1) close(conn.fd);
 
     return 0;
 
@@ -1730,8 +1803,6 @@ fail:
     send_err(conn, err);
 
     if (fd_file != -1) close(fd_file);
-    if (fd_dir != -1) close(fd_dir);
-    if (conn.fd != -1) close(conn.fd);
 
     return 1;
 }
@@ -1739,24 +1810,51 @@ fail:
 static
 int cmd_send(char** args, int args_len)
 {
-    // unc send ADDRESS [PORT] FILEPATH: the number of arguments says whether PORT is there
-    if (args_len != 2 && args_len != 3) {
-        fprintf(stderr, "usage: unc send ADDRESS [PORT] FILEPATH\n");
+    int port = UNC_PORT_DEFAULT;
+    const char* address = "127.0.0.1";
+
+    char* args_pos[1] = {0};
+    u32 args_pos_len = 0;
+
+    for (int i = 0; i < args_len; i += 1) {
+        if (strcmp(args[i], "-port") == 0) {
+            if (i+1 == args_len) {
+                fprintf(stderr, "error: -port needs a value\n");
+                return 1;
+            }
+            i += 1;
+            port = parse_port(args[i]);
+            if (port == -1) {
+                fprintf(stderr, "error: invalid port\n");
+                return 1;
+            }
+            continue;
+        }
+
+        if (strcmp(args[i], "-addr") == 0) {
+            if (i+1 == args_len) {
+                fprintf(stderr, "error: -addr needs a value\n");
+                return 1;
+            }
+            i += 1;
+            address = args[i];
+            continue;
+        }
+
+        if (args_pos_len == 1) {
+            args_pos_len = 2; // too many
+            break;
+        }
+
+        args_pos[args_pos_len] = args[i];
+        args_pos_len += 1;
+    }
+
+    if (args_pos_len != 1) {
+        fprintf(stderr, "usage: unc send [-addr ADDRESS] [-port PORT] FILEPATH\n");
         return 1;
     }
-    const char* receiver_address = args[0];
-    int receiver_port = UNC_PORT_DEFAULT;
-    if (args_len == 3) {
-        receiver_port = parse_port(args[1]);
-        if (receiver_port == -1) {
-            fprintf(stderr, "error: invalid port\n");
-            return 1;
-        }
-    }
-    const char* filepath = args[args_len - 1];
-
-    // TODO: if path is dir, list and transfer all, maybe enable only when a flag is given (like -dir)
-    const u32 num_files = 1;
+    const char* filepath = args_pos[0];
 
     // sensible defaults
     const u32 chunk_len = UNC_CHUNK_LEN_DEFAULT;
@@ -1800,7 +1898,7 @@ int cmd_send(char** args, int args_len)
 
     // connect to receiver
     {
-        Error err = tcp_dial(&conn, receiver_address, receiver_port, UNC_TCP_CONNECT_TIMEOUT_MS);
+        Error err = tcp_dial(&conn, address, port, UNC_TCP_CONNECT_TIMEOUT_MS);
         if (err != NULL) {
             fprintf(stderr, "error: tcp_dial: %s\n", err);
             goto fail;
@@ -1815,7 +1913,7 @@ int cmd_send(char** args, int args_len)
 
     // send HANDSHAKE
     {
-        const MsgHandshake msg = { .version = UNC_PROTOCOL_VERSION, .num_files = num_files };
+        const MsgHandshake msg = { .version = UNC_PROTOCOL_VERSION };
         Error err = send_msg_handshake(conn, msg);
         if (err != NULL) {
             fprintf(stderr, "error: send_MsgHandshake: %s\n", err);
@@ -1983,10 +2081,22 @@ void print_usage(FILE* out)
 {
     fprintf(out,
             "usage:\n"
-            "  unc recv DIRPATH [PORT]             receive one file into DIRPATH\n"
-            "  unc send ADDRESS [PORT] FILEPATH    send FILEPATH to the receiver at ADDRESS\n"
-            "  unc -h | --help                     show this help\n"
-            "PORT defaults to %d on both sides.\n", UNC_PORT_DEFAULT);
+            "  unc recv [-loop] [-addr ADDRESS] [-port PORT] DIRPATH\n"
+            "\n"
+            "      Receive one file into DIRPATH.\n"
+            "      -loop          keep receiving, one sender at a time, until stopped\n"
+            "      -addr ADDRESS  use ADDRESS to listen on; default 127.0.0.1\n"
+            "      -port PORT     use PORT to listen on; default " UNC_PORT_DEFAULT_STR "\n"
+            "\n"
+            "  unc send [-addr ADDRESS] [-port PORT] FILEPATH\n"
+            "\n"
+            "      Send FILEPATH to the receiver at ADDRESS:PORT.\n"
+            "      -addr ADDRESS  send to ADDRESS; default 127.0.0.1\n"
+            "      -port PORT     send to PORT; default " UNC_PORT_DEFAULT_STR "\n"
+            "\n"
+            "  unc -help\n"
+            "\n"
+            "      Show this help\n");
 }
 
 int main(int argc, char** argv)
@@ -2000,7 +2110,7 @@ int main(int argc, char** argv)
     }
 
     const char* cmd = args[0];
-    if (strcmp(cmd, "-h") == 0 || strcmp(cmd, "--help") == 0) {
+    if (strcmp(cmd, "-help") == 0) {
         print_usage(stdout);
         return 0;
     }

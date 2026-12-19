@@ -25,7 +25,7 @@ pub const SIGPIPE: c_int = 13; // same number on Linux, macOS and the BSDs
 pub const SIG_IGN: usize = 1;
 
 pub const CHUNK: usize = 512 * 1024; // UNC_CHUNK_LEN_DEFAULT, the sender's chunk_len
-pub const PORT: u16 = 24242; // UNC_PORT_DEFAULT; the tests pass it explicitly
+pub const PORT: u16 = 24242; // UNC_PORT_DEFAULT; most tests pass it explicitly with -port
 
 // wire format: u8 kind + u32 length, little endian
 pub const HANDSHAKE: u8 = 1;
@@ -212,16 +212,14 @@ pub const SendOptions = struct {
     argv: ?[]const []const u8 = null,
 };
 
-/// unc send ADDRESS PORT PATH
+/// unc send -addr ADDRESS -port PORT PATH
 pub fn send(t: *Case, path: []const u8, o: SendOptions) !RunResult {
     var args: std.ArrayList([]const u8) = .empty;
     try args.append(t.a, "send");
     if (o.argv) |av| {
         try args.appendSlice(t.a, av);
     } else {
-        try args.append(t.a, o.address);
-        try args.append(t.a, try t.a.print("{d}", .{o.port}));
-        try args.append(t.a, path);
+        try args.appendSlice(t.a, &.{ "-addr", o.address, "-port", try t.a.print("{d}", .{o.port}), path });
     }
     return run(t, args.items, o.timeout_ms, "sender");
 }
@@ -229,16 +227,23 @@ pub fn send(t: *Case, path: []const u8, o: SendOptions) !RunResult {
 pub const Receiver = struct {
     proc: Proc,
 
-    /// unc recv DIR [PORT], started and waited for until it prints "listening"
+    /// unc recv [-port PORT] DIR, started and waited for until it prints "listening"
     pub fn start(t: *Case, dst: []const u8, port: ?u16) !Receiver {
+        var args: std.ArrayList([]const u8) = .empty;
+        if (port) |p| try args.appendSlice(t.a, &.{ "-port", try t.a.print("{d}", .{p}) });
+        try args.append(t.a, dst);
+        return startArgs(t, args.items);
+    }
+
+    /// unc recv ARGS..., started and waited for until it prints "listening"
+    pub fn startArgs(t: *Case, recv_args: []const []const u8) !Receiver {
         var attempt: u32 = 0;
         var last: []const u8 = "";
         while (attempt < 25) : (attempt += 1) {
             const out_path = try t.path("{s}/recv-{d}.err", .{ t.root, t.nextId() });
             var args: std.ArrayList([]const u8) = .empty;
             try args.append(t.a, "recv");
-            try args.append(t.a, dst);
-            if (port) |p| try args.append(t.a, try t.a.print("{d}", .{p}));
+            try args.appendSlice(t.a, recv_args);
             var p = try spawn(t, args.items, out_path);
 
             const deadline = nowMs() + 10_000;
@@ -271,6 +276,18 @@ pub const Receiver = struct {
 
     pub fn kill(r: *Receiver) void {
         r.proc.kill();
+    }
+
+    /// true if it has not exited (a -loop receiver must outlive every transfer)
+    pub fn running(r: *Receiver) bool {
+        return !r.proc.poll();
+    }
+
+    /// everything it printed so far; fails the test on a sanitizer report
+    pub fn output(r: *Receiver, t: *Case) ![]const u8 {
+        const out = t.readFile(r.proc.out_path) orelse "";
+        if (sanitizerReport(out)) |rep| return t.fail("sanitizer report in receiver:\n{s}", .{rep});
+        return out;
     }
 };
 
@@ -420,12 +437,12 @@ pub fn hdr(a: Allocator, kind: u8, n: u32) ![]u8 {
     return l.items;
 }
 
-pub const HandshakeOpts = struct { version: u32 = 1, num_files: u32 = 1, pad: []const u8 = "" };
+/// HANDSHAKE: u32 version
+pub const HandshakeOpts = struct { version: u32 = 1, pad: []const u8 = "" };
 
 pub fn mHandshake(a: Allocator, o: HandshakeOpts) ![]u8 {
     var p: std.ArrayList(u8) = .empty;
     try putU32(&p, a, o.version);
-    try putU32(&p, a, o.num_files);
     try p.appendSlice(a, o.pad);
     return frameOf(a, HANDSHAKE, p.items);
 }

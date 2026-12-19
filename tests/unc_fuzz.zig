@@ -211,7 +211,7 @@ fn sender_with_hostile_replies(t: *Case) anyerror!void {
         t.rng = caseSeed(case);
         const p = try t.writeSrc("fs.bin", try t.rand(t.below(2 * CHUNK)));
         const lfd = try listenOn(t, PORT);
-        var sp = spawn(t, &.{ "send", "127.0.0.1", "24242", p }, try t.path("{s}/sender-{d}.out", .{ t.root, case })) catch |err| {
+        var sp = spawn(t, &.{ "send", "-port", "24242", p }, try t.path("{s}/sender-{d}.out", .{ t.root, case })) catch |err| {
             _ = c.close(lfd);
             return err;
         };

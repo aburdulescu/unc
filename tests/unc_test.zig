@@ -24,6 +24,7 @@ const CHUNKMSG = common.CHUNKMSG;
 const Case = common.Case;
 const Client = common.Client;
 const ERROR = common.ERROR;
+const FILE = common.FILE;
 const Exit = common.Exit;
 const Frame = common.Frame;
 const HAVE = common.HAVE;
@@ -31,6 +32,7 @@ const PORT = common.PORT;
 const Proc = common.Proc;
 const Receiver = common.Receiver;
 const RunOptions = common.RunOptions;
+const START = common.START;
 const T = common.T;
 const Test = common.Test;
 const acceptWithin = common.acceptWithin;
@@ -228,14 +230,6 @@ fn trailing_bytes_after_messages(t: *Case) anyerror!void {
         .chunks = &.{try mChunk(t.a, 0, data, null)},
     });
     try expectRejected(t, e, "trail.bin");
-}
-
-fn num_files_not_one(t: *Case) anyerror!void {
-    const data = try t.rand(1000);
-    const e = try hostile(t, &.{ try mHandshake(t.a, .{ .num_files = 2 }), try mFile(t.a, data.len, CHUNK, "two.bin", "") }, .{
-        .chunks = &.{try mChunk(t.a, 0, data, null)},
-    });
-    if (e.ok()) return t.fail("receiver announced 2 files, got 1, and exited 0", .{});
 }
 
 /// the bytes with control characters written as \xNN, for messages
@@ -514,26 +508,46 @@ fn send_usage_errors(t: *Case) anyerror!void {
     const p = try t.writeSrc("u.bin", try t.rand(10));
     const cases = [_][]const []const u8{
         &.{},
-        &.{p},
-        &.{ "127.0.0.1", "24242", p, "extra" },
+        &.{ p, "extra" },
+        &.{ "-port", "24242", p, "extra" },
+        &.{"-port"}, // a flag without its value
+        &.{ p, "-port" },
+        &.{ p, "-addr" },
     };
     for (cases) |argv| {
         const s = try send(t, "", .{ .timeout_ms = 5_000, .argv = argv });
         if (s.exit.ok() or s.exit.isTimeout()) return t.fail("unc send with {d} arguments: {s}", .{ argv.len, s.exit.describe(t.a) });
-        if (!contains(s.out, "usage")) return t.fail("unc send with {d} arguments printed no usage line: {s}", .{ argv.len, tail(s.out, 200) });
+        if (!contains(s.out, "usage") and !contains(s.out, "needs a value"))
+            return t.fail("unc send with {d} arguments printed neither usage nor the missing value: {s}", .{ argv.len, tail(s.out, 200) });
+    }
+}
+
+fn recv_usage_errors(t: *Case) anyerror!void {
+    const cases = [_][]const []const u8{
+        &.{"recv"},
+        &.{ "recv", t.dst, "extra" },
+        &.{ "recv", t.dst, "-port" },
+        &.{ "recv", t.dst, "-addr" },
+        &.{ "recv", "-loop" },
+    };
+    for (cases) |argv| {
+        const res = try run(t, argv, 5_000, "receiver");
+        if (res.exit.ok() or res.exit.isTimeout()) return t.fail("unc with {d} arguments: {s}", .{ argv.len, res.exit.describe(t.a) });
+        if (!contains(res.out, "usage") and !contains(res.out, "needs a value"))
+            return t.fail("unc with {d} arguments printed neither usage nor the missing value: {s}", .{ argv.len, tail(res.out, 200) });
     }
 }
 
 fn default_and_custom_ports(t: *Case) anyerror!void {
-    // recv DIRPATH [PORT] and send ADDRESS [PORT] FILEPATH: PORT defaults to 24242
+    // no -port on either side: both use UNC_PORT_DEFAULT; no -addr: both use 127.0.0.1
     const data = try t.rand(5000);
     const p = try t.writeSrc("dp.bin", data);
     {
-        var r = try Receiver.start(t, t.dst, null); // default port
+        var r = try Receiver.startArgs(t, &.{t.dst});
         defer r.kill();
-        const s = try send(t, "", .{ .argv = &.{ "127.0.0.1", p } }); // no PORT
+        const s = try send(t, "", .{ .argv = &.{p} });
         _ = try r.finish(t, 20_000);
-        if (!s.exit.ok()) return t.fail("send without PORT to a default receiver failed: {s}", .{tail(s.out, 200)});
+        if (!s.exit.ok()) return t.fail("send with no flags to a receiver with no flags failed: {s}", .{tail(s.out, 200)});
     }
     const other = PORT + 1;
     const q = try t.writeSrc("cp.bin", data);
@@ -548,30 +562,62 @@ fn default_and_custom_ports(t: *Case) anyerror!void {
     try t.expectFile("cp.bin", data);
 }
 
+fn flags_in_any_order(t: *Case) anyerror!void {
+    // flags before or after the path, -addr and -port both consumed with their values
+    const other = try t.a.print("{d}", .{PORT + 2});
+    const data = try t.rand(3000);
+    const forms = [_]struct { recv_args: []const []const u8, send_args: []const []const u8 }{
+        .{ .recv_args = &.{ "-addr", "127.0.0.1", "-port", other, t.dst }, .send_args = &.{ "-addr", "127.0.0.1", "-port", other, "NAME" } },
+        .{ .recv_args = &.{ t.dst, "-port", other, "-addr", "127.0.0.1" }, .send_args = &.{ "NAME", "-port", other, "-addr", "127.0.0.1" } },
+        .{ .recv_args = &.{ "-port", other, t.dst }, .send_args = &.{ "-port", other, "NAME", "-addr", "localhost" } },
+    };
+    for (forms, 0..) |f, k| {
+        const name = try t.a.print("o{d}.bin", .{k});
+        const p = try t.writeSrc(name, data);
+        const argv = try t.a.dupe([]const u8, f.send_args);
+        for (argv) |*arg| {
+            if (mem.eql(u8, arg.*, "NAME")) arg.* = p;
+        }
+        var r = try Receiver.startArgs(t, f.recv_args);
+        defer r.kill();
+        const s = try send(t, "", .{ .argv = argv });
+        _ = try r.finish(t, 20_000);
+        if (!s.exit.ok()) return t.fail("form {d} failed: {s}", .{ k, tail(s.out, 300) });
+        try t.expectFile(name, data);
+    }
+}
+
 fn recv_rejects_bad_port(t: *Case) anyerror!void {
     for ([_][]const u8{ "0", "65536", "abc" }) |port| {
-        const res = try run(t, &.{ "recv", t.dst, port }, 5_000, "receiver");
+        const res = try run(t, &.{ "recv", "-port", port, t.dst }, 5_000, "receiver");
         if (res.exit.ok() or !contains(res.out, "port"))
-            return t.fail("unc recv DIR {s}: {s} {s}", .{ port, res.exit.describe(t.a), tail(res.out, 200) });
+            return t.fail("unc recv -port {s} DIR: {s} {s}", .{ port, res.exit.describe(t.a), tail(res.out, 200) });
     }
+}
+
+fn recv_rejects_bad_address(t: *Case) anyerror!void {
+    // an address that does not resolve: an error that names it, not a hang
+    const res = try run(t, &.{ "recv", "-addr", "no-such-host.invalid", t.dst }, 15_000, "receiver");
+    if (res.exit.ok() or res.exit.isTimeout()) return t.fail("unc recv -addr no-such-host.invalid: {s}", .{res.exit.describe(t.a)});
+    if (!contains(res.out, "no-such-host.invalid")) return t.fail("the error does not name the address: {s}", .{tail(res.out, 200)});
 }
 
 fn send_rejects_bad_port(t: *Case) anyerror!void {
     const p = try t.writeSrc("b.bin", try t.rand(10));
     for ([_][]const u8{ "0", "-1", "65536", "99999", "abc", "24242x", "" }) |port| {
-        const s = try send(t, "", .{ .timeout_ms = 5_000, .argv = &.{ "127.0.0.1", port, p } });
+        const s = try send(t, "", .{ .timeout_ms = 5_000, .argv = &.{ "-port", port, p } });
         if (s.exit.ok() or s.exit.isTimeout()) return t.fail("port \"{s}\": {s}", .{ port, s.exit.describe(t.a) });
         if (!contains(s.out, "port")) return t.fail("port \"{s}\" was not reported as a bad port: {s}", .{ port, lastLine(s.out) });
     }
 }
 
 fn send_rejects_extra_arguments(t: *Case) anyerror!void {
-    // "unc send HOST PORT a b" must not quietly send only a
+    // "unc send a b" must not quietly send only a
     const a = try t.writeSrc("x1.bin", try t.rand(10));
     const b = try t.writeSrc("x2.bin", try t.rand(10));
     var r = try Receiver.start(t, t.dst, null);
     defer r.kill();
-    const s = try send(t, "", .{ .timeout_ms = 5_000, .argv = &.{ "127.0.0.1", "24242", a, b } });
+    const s = try send(t, "", .{ .timeout_ms = 5_000, .argv = &.{ "-port", "24242", a, b } });
     r.kill();
     if (s.exit.ok()) return t.fail("unc send with two files exited 0 (sent only the first)", .{});
     if (!contains(s.out, "usage")) return t.fail("no usage line: {s}", .{tail(s.out, 200)});
@@ -586,7 +632,7 @@ fn refused_connection_says_refused(t: *Case) anyerror!void {
 }
 
 fn help_and_no_arguments(t: *Case) anyerror!void {
-    const cases = [_][]const []const u8{ &.{}, &.{"-h"}, &.{"--help"} };
+    const cases = [_][]const []const u8{ &.{}, &.{"-help"} };
     for (cases) |argv| {
         const res = try run(t, argv, 5_000, "unc");
         if (!contains(res.out, "unc send") or !contains(res.out, "unc recv"))
@@ -603,7 +649,7 @@ fn source_shrinks_while_sending(t: *Case) anyerror!void {
     const size = 64 * CHUNK;
     const p = try t.writeSrc("shrink.bin", try t.rand(size));
     const lfd = try listenOn(t, PORT);
-    var sp = spawn(t, &.{ "send", "127.0.0.1", "24242", p }, try t.path("{s}/sender.out", .{t.root})) catch |err| {
+    var sp = spawn(t, &.{ "send", "-port", "24242", p }, try t.path("{s}/sender.out", .{t.root})) catch |err| {
         _ = c.close(lfd);
         return err;
     };
@@ -656,7 +702,7 @@ fn file_too_large_refused_before_dial(t: *Case) anyerror!void {
 fn fakeReceiverError(t: *Case, payload: []const u8, declared: u32) !struct { exit: Exit, out: []const u8 } {
     const p = try t.writeSrc("fe.bin", try t.rand(1000));
     const lfd = try listenOn(t, PORT);
-    var sp = spawn(t, &.{ "send", "127.0.0.1", "24242", p }, try t.path("{s}/sender-{d}.out", .{ t.root, t.nextId() })) catch |err| {
+    var sp = spawn(t, &.{ "send", "-port", "24242", p }, try t.path("{s}/sender-{d}.out", .{ t.root, t.nextId() })) catch |err| {
         _ = c.close(lfd);
         return err;
     };
@@ -874,6 +920,138 @@ fn name_is_an_existing_directory(t: *Case) anyerror!void {
 }
 
 // ---------------------------------------------------------------------------
+// recv -loop: one receiver, many transfers
+
+/// unc recv -loop DIR on the default port
+fn startLoop(t: *Case) !Receiver {
+    return Receiver.startArgs(t, &.{ "-loop", t.dst });
+}
+
+/// fails the test if the -loop receiver exited or printed a sanitizer report
+fn expectRunning(t: *Case, r: *Receiver, after: []const u8) !void {
+    sleepMs(50); // let it finish with the connection that just ended
+    const out = try r.output(t);
+    if (!r.running()) return t.fail("the -loop receiver exited after {s}:\n{s}", .{ after, tail(out, 400) });
+}
+
+/// the next frame must be ERROR and its text must contain want
+fn expectError(t: *Case, cl: *Client, want: []const u8) !void {
+    const f = cl.frame() orelse return t.fail("no reply, expected ERROR containing \"{s}\"", .{want});
+    if (f.kind != ERROR) return t.fail("reply kind {d}, expected ERROR containing \"{s}\"", .{ f.kind, want });
+    if (f.payload.len < 4 or !contains(f.payload[4..], want))
+        return t.fail("ERROR text does not contain \"{s}\": {s}", .{ want, if (f.payload.len >= 4) f.payload[4..] else "" });
+}
+
+fn loop_several_transfers(t: *Case) anyerror!void {
+    var r = try startLoop(t);
+    defer r.kill();
+    const sizes = [_]usize{ 3 * CHUNK + 17, 1, 0, CHUNK };
+    var datas: [sizes.len][]u8 = undefined;
+    var paths: [sizes.len][:0]u8 = undefined;
+    for (sizes, 0..) |n, k| {
+        datas[k] = try t.rand(n);
+        paths[k] = try t.writeSrc(try t.a.print("l{d}.bin", .{k}), datas[k]);
+        const s = try send(t, paths[k], .{});
+        if (!s.exit.ok()) return t.fail("transfer {d} failed: {s}", .{ k, tail(s.out, 300) });
+        try expectRunning(t, &r, "a transfer");
+    }
+    // an identical resend on the same receiver sends nothing
+    const again = try send(t, paths[0], .{});
+    if (!again.exit.ok()) return t.fail("identical resend failed: {s}", .{tail(again.out, 300)});
+    if (!contains(again.out, "transfer 0.000 MiB")) return t.fail("identical resend sent data: {s}", .{lastLine(again.out)});
+    try expectRunning(t, &r, "the identical resend");
+    for (datas, 0..) |d, k| try t.expectFile(try t.a.print("l{d}.bin", .{k}), d);
+}
+
+fn loop_survives_bad_peers(t: *Case) anyerror!void {
+    var r = try startLoop(t);
+    defer r.kill();
+    {
+        // connects and leaves at once
+        var cl = try Client.connect(t);
+        cl.close();
+        try expectRunning(t, &r, "a peer that closed at once");
+    }
+    {
+        // not the protocol at all
+        var cl = try Client.connect(t);
+        _ = sendAll(cl.fd, "GET / HTTP/1.0\r\n\r\n");
+        _ = cl.frame();
+        cl.close();
+        try expectRunning(t, &r, "a peer that sent garbage");
+    }
+    {
+        // a FILE header claiming 32 MiB: refused before anything is read or allocated
+        var cl = try Client.connect(t);
+        _ = cl.sendMsgs(&.{ try mHandshake(t.a, .{}), try hdr(t.a, FILE, 32 << 20) });
+        try expectError(t, &cl, "too big");
+        cl.close();
+        try expectRunning(t, &r, "a 32 MiB FILE header");
+    }
+    {
+        // a START header claiming 32 MiB
+        var cl = try Client.connect(t);
+        _ = cl.sendMsgs(&.{ try mHandshake(t.a, .{}), try mFile(t.a, 10, CHUNK, "st.bin", "") });
+        if (cl.reply() != HAVE) return t.fail("no HAVE after FILE", .{});
+        _ = cl.sendMsgs(&.{try hdr(t.a, START, 32 << 20)});
+        try expectError(t, &cl, "START");
+        cl.close();
+        try expectRunning(t, &r, "a 32 MiB START header");
+    }
+    {
+        // a refused transfer (path in the name) is reported and the receiver goes on
+        var cl = try Client.connect(t);
+        _ = cl.sendMsgs(&.{ try mHandshake(t.a, .{}), try mFile(t.a, 10, CHUNK, "../x.bin", "") });
+        _ = cl.frame();
+        cl.close();
+        try expectRunning(t, &r, "a refused name");
+    }
+    // after all that, a real transfer still works
+    const data = try t.rand(2 * CHUNK + 5);
+    const s = try send(t, try t.writeSrc("after.bin", data), .{});
+    if (!s.exit.ok()) return t.fail("transfer after the bad peers failed: {s}", .{tail(s.out, 300)});
+    try t.expectFile("after.bin", data);
+    try expectRunning(t, &r, "the last transfer");
+}
+
+fn loop_sender_killed_then_resumes(t: *Case) anyerror!void {
+    var r = try startLoop(t);
+    defer r.kill();
+    const data = try t.rand(64 << 20);
+    const p = try t.writeSrc("big.bin", data);
+    var sp = try spawn(t, &.{ "send", "-port", "24242", p }, try t.path("{s}/sender-killed.out", .{t.root}));
+    // kill the sender once the receiver has written something, so there is a .part to resume
+    const part = try t.dstPath("big.bin.part");
+    const deadline = nowMs() + 10_000;
+    while (nowMs() < deadline) : (sleepMs(5)) {
+        const st = Dir.cwd().statFile(common.io, part, .{}) catch continue;
+        if (st.size > 0) break;
+    }
+    sp.kill();
+    try expectRunning(t, &r, "a sender killed mid-file");
+    const s = try send(t, p, .{ .timeout_ms = 60_000 });
+    if (!s.exit.ok()) return t.fail("resend after the kill failed: {s}", .{tail(s.out, 300)});
+    try t.expectFile("big.bin", data);
+    try expectRunning(t, &r, "the resumed transfer");
+}
+
+fn loop_many_transfers(t: *Case) anyerror!void {
+    // 300 connections: more than macOS's default limit of 256 open files, so a
+    // descriptor leaked per connection would make the receiver fail here
+    var r = try startLoop(t);
+    defer r.kill();
+    var k: u32 = 0;
+    while (k < 300) : (k += 1) {
+        const data = try t.rand(@as(usize, k % 7) * 1000 + 1);
+        const name = try t.a.print("m{d}.bin", .{k % 10});
+        const s = try send(t, try t.writeSrc(name, data), .{});
+        if (!s.exit.ok()) return t.fail("transfer {d} failed: {s}", .{ k, tail(s.out, 300) });
+        if (k + 1 == 300) try t.expectFile(name, data);
+    }
+    try expectRunning(t, &r, "300 transfers");
+}
+
+// ---------------------------------------------------------------------------
 // the list
 
 const tests = [_]Test{
@@ -895,7 +1073,6 @@ const tests = [_]Test{
     T("hostile/size_without_chunks", "size-check", size_without_chunks),
     T("hostile/short_chunk_frames", "size-check", short_chunk_frames),
     T("hostile/trailing_bytes_after_messages", "msg-len-exact", trailing_bytes_after_messages),
-    T("hostile/num_files_not_one", "msg-len-exact", num_files_not_one),
     T("hostile/control_characters_in_name", "ansi-name", control_characters_in_name),
     T("hostile/control_character_at_end_of_name", "ansi-name", control_character_at_end_of_name),
     T("hostile/name_with_trailing_nul_rejected", "", name_with_trailing_nul_rejected),
@@ -920,8 +1097,11 @@ const tests = [_]Test{
     T("sender/send_directory_or_missing", "", send_directory_or_missing),
     T("sender/send_to_hostname", "", send_to_hostname),
     T("sender/send_usage_errors", "", send_usage_errors),
+    T("cli/recv_usage_errors", "", recv_usage_errors),
     T("cli/default_and_custom_ports", "qol-port", default_and_custom_ports),
+    T("cli/flags_in_any_order", "", flags_in_any_order),
     T("cli/recv_rejects_bad_port", "qol-port", recv_rejects_bad_port),
+    T("cli/recv_rejects_bad_address", "", recv_rejects_bad_address),
     T("sender/send_rejects_bad_port", "port-arg", send_rejects_bad_port),
     T("sender/send_rejects_extra_arguments", "extra-args", send_rejects_extra_arguments),
     T("sender/refused_connection_says_refused", "dial-reason", refused_connection_says_refused),
@@ -939,6 +1119,10 @@ const tests = [_]Test{
     T("resume/many_interruptions_then_complete", "", many_interruptions_then_complete),
     T("resume/large_file_64_mib", "", large_file_64_mib),
     T("hostile/name_is_an_existing_directory", "", name_is_an_existing_directory),
+    T("loop/several_transfers", "qol-serve", loop_several_transfers),
+    T("loop/survives_bad_peers", "qol-serve", loop_survives_bad_peers),
+    T("loop/sender_killed_then_resumes", "qol-serve", loop_sender_killed_then_resumes),
+    T("loop/many_transfers", "qol-serve", loop_many_transfers),
 };
 
 fn usage() noreturn {
