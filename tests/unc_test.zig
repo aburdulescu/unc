@@ -95,7 +95,9 @@ fn identical_resend_leaves_file_alone(t: *Case) anyerror!void {
     _ = try t.transfer("a.bin", data);
     const p = try t.dstPath("a.bin");
     const st = try Dir.cwd().statFile(common.io, p, .{});
-    _ = try t.transfer("a.bin", data);
+    // the source is left untouched: rewriting it would give it a new mtime, which the
+    // receiver rightly copies (whole seconds, so only when the second changed: flaky)
+    _ = try t.transferExisting("a.bin", data);
     const st2 = try Dir.cwd().statFile(common.io, p, .{});
     if (st.inode != st2.inode or st.mtime.nanoseconds != st2.mtime.nanoseconds)
         return t.fail("destination file was rewritten although it was already identical", .{});
