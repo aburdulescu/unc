@@ -35,6 +35,12 @@
 #define _DARWIN_C_SOURCE
 #endif
 
+// NetBSD's <sys/stat.h> declares fchmod (POSIX since 2001) only with
+// _NETBSD_SOURCE or _XOPEN_SOURCE
+#if defined(__NetBSD__)
+#define _NETBSD_SOURCE
+#endif
+
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
