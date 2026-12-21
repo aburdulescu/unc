@@ -122,12 +122,9 @@ jobs:
           Binaries are static on Linux. After downloading one:
 
               chmod +x unc-$version-linux-x86_64
-              xattr -d com.apple.quarantine unc-$version-macos-aarch64   # macOS, if downloaded with a browser
 
           Check the downloads with \`sha256sum -c SHA256SUMS\` (macOS: \`shasum -a 256 -c SHA256SUMS\`).
 
           \`unc.c\` is the whole program in one file (xxHash included): \`cc -O2 unc.c -o unc\`.
-
-          LICENSE (MIT) covers unc; LICENSE-xxhash (BSD 2-Clause) covers the xxHash code in every binary and in unc.c.
           NOTES
           gh release create "$GITHUB_REF_NAME" --draft --title "unc $version" --notes-file notes.md zig-out/dist/*
