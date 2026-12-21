@@ -3,7 +3,7 @@
 //!   dist amalgamate UNC_C XXHASH_H VERSION OUT
 //!                                        unc.c with xxhash.h pasted in place of its
 //!                                        #include line, so it builds as one file, and
-//!                                        its default UNC_VERSION "0.0.0-dev" set to VERSION
+//!                                        its default UNC_VERSION "dev" set to VERSION
 //!   dist license XXHASH_H OUT            xxHash's license: the header's first comment
 //!   dist sums OUT NAME=PATH...           SHA256SUMS, in the format `sha256sum -c` and
 //!                                        `shasum -a 256 -c` read
@@ -41,9 +41,9 @@ pub fn main(init: std.process.Init) !void {
         const version = args[4];
 
         // the version: the one default definition becomes the release's
-        const dev = "\n#define UNC_VERSION \"0.0.0-dev\"\n";
-        const v_at = mem.find(u8, unc_in, dev) orelse fail("{s} has no #define UNC_VERSION \"0.0.0-dev\" line", .{args[2]});
-        if (mem.find(u8, unc_in[v_at + dev.len - 1 ..], dev) != null) fail("{s} defines UNC_VERSION \"0.0.0-dev\" more than once", .{args[2]});
+        const dev = "\n#define UNC_VERSION \"dev\"\n";
+        const v_at = mem.find(u8, unc_in, dev) orelse fail("{s} has no #define UNC_VERSION \"dev\" line", .{args[2]});
+        if (mem.find(u8, unc_in[v_at + dev.len - 1 ..], dev) != null) fail("{s} defines UNC_VERSION \"dev\" more than once", .{args[2]});
         const unc = try mem.concat(a, u8, &.{ unc_in[0 .. v_at + 1], "#define UNC_VERSION \"", version, "\"\n", unc_in[v_at + dev.len ..] });
 
         // the include must be a line of its own, and there must be exactly one

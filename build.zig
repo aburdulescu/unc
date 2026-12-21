@@ -182,6 +182,7 @@ fn setSanitizerEnv(run: *std.Build.Step.Run) void {
 // The release, in zig-out/dist:
 //   unc.c                    one file: unc.c with xxhash.h pasted in; builds with cc alone
 //   unc-VERSION-OS-ARCH      ReleaseSafe binaries for dist_targets, statically linked on Linux
+//                            (unc-OS-ARCH without -Ddist-version)
 //   LICENSE, LICENSE-xxhash  unc's MIT license and xxHash's BSD license (needed with binaries)
 //   readme.txt
 //   SHA256SUMS               check with: sha256sum -c SHA256SUMS (or shasum -a 256 -c)
@@ -195,10 +196,14 @@ const dist_targets = [_]std.Target.Query{
 };
 
 fn addDist(b: *std.Build) void {
-    const version = b.option([]const u8, "dist-version", "release version, semver such as 0.1.0: in the file names and in unc -version (default: 0.0.0-dev)") orelse "0.0.0-dev";
+    // without it: unc-OS-ARCH file names, and unc -version says unc.c's default, dev
+    const version_opt = b.option([]const u8, "dist-version", "release version, semver such as 0.1.0: in the file names and in unc -version");
     // semver allows only digits, letters, '.', '-' and '+': safe in a C string and in file names
-    _ = std.SemanticVersion.parse(version) catch
-        std.debug.panic("-Ddist-version: \"{s}\" is not a semantic version such as 0.1.0 (no leading v)", .{version});
+    if (version_opt) |v| {
+        _ = std.SemanticVersion.parse(v) catch
+            std.debug.panic("-Ddist-version: \"{s}\" is not a semantic version such as 0.1.0 (no leading v)", .{v});
+    }
+    const version = version_opt orelse "dev";
     // c_flags plus -DUNC_VERSION="VERSION"; the quotes are part of the macro, no shell is involved
     const dist_flags = std.mem.concat(b.allocator, []const u8, &.{ &c_flags, &.{b.fmt("-DUNC_VERSION=\"{s}\"", .{version})} }) catch @panic("OOM");
     const dist = b.step("dist", "release files in zig-out/dist: one-file unc.c, binaries, licenses, SHA256SUMS");
@@ -251,7 +256,7 @@ fn addDist(b: *std.Build) void {
 
     // binaries
     for (dist_targets) |q| {
-        const name = b.fmt("unc-{s}-{s}", .{ version, targetName(b, q) });
+        const name = if (version_opt) |v| b.fmt("unc-{s}-{s}", .{ v, targetName(b, q) }) else b.fmt("unc-{s}", .{targetName(b, q)});
         const exe = b.addExecutable(.{
             .name = "unc",
             .root_module = b.createModule(.{

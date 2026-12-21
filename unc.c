@@ -79,7 +79,7 @@ typedef int64_t  i64;
 #define unc_static_assert(cond) typedef char UNC_CAT(unc_static_assert_, __LINE__)[(cond) ? 1 : -1]
 
 #ifndef UNC_VERSION
-#define UNC_VERSION "0.0.0-dev"
+#define UNC_VERSION "dev"
 #endif
 
 #define UNC_PART_SUFFIX ".part"

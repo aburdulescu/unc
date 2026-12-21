@@ -1,11 +1,10 @@
-# Tests on every push and pull request; a tag vX.Y also makes a draft release.
+# Tests on every push and pull request; a tag vX.Y.Z also makes a draft release.
 #
 #   test     unit, e2e and fuzz (ASan + UBSan) on Linux with gcc and clang, and on macOS
-#   cross    every target in build.zig (catches header problems such as NetBSD's fchmod)
+#   cross    every target in build.zig (catches build problems on other platforms)
 #   dist     zig build dist, then: the single unc.c builds alone with plain cc,
 #            SHA256SUMS checks, and the binary for the runner's own system runs
-#   release  only for tags v*: checks the tag against UNC_VERSION, builds the release
-#            files and uploads them to a draft GitHub release (publish it by hand)
+#   release  only for tags v*: builds the release files with the tag as the version (v0.1.0 -> 0.1.0)
 
 name: ci
 
@@ -68,8 +67,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, bin: unc-dev-linux-x86_64, sum: sha256sum }
-          - { os: macos-latest, bin: unc-dev-macos-aarch64, sum: shasum -a 256 }
+          - { os: ubuntu-latest, bin: unc-linux-x86_64, sum: sha256sum }
+          - { os: macos-latest, bin: unc-macos-aarch64, sum: shasum -a 256 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -104,15 +103,13 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
-      - name: the tag matches UNC_VERSION
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          grep -q "^#define UNC_VERSION \"$version\"$" unc.c || {
-            echo "tag $GITHUB_REF_NAME, but unc.c has: $(grep '^#define UNC_VERSION' unc.c)"
-            exit 1
-          }
       - name: zig build dist
         run: zig build dist -Ddist-version="${GITHUB_REF_NAME#v}"
+      - name: the binary reports the tag's version
+        run: |
+          got=$(zig-out/dist/unc-"${GITHUB_REF_NAME#v}"-linux-x86_64 -version)
+          test "$got" = "unc version ${GITHUB_REF_NAME#v}" || { echo "got: $got"; exit 1; }
+          grep -q "^#define UNC_VERSION \"${GITHUB_REF_NAME#v}\"$" zig-out/dist/unc.c
       - name: draft release
         env:
           GH_TOKEN: ${{ github.token }}
