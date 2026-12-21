@@ -6,7 +6,7 @@ const builtin = @import("builtin");
 // zig build -Dtarget=linux-arm,macos-aarch64 several (comma separated)
 // zig build -Dtarget=all                     all supported targets
 // zig build -Dtarget=list                    print the target names and stop
-// zig build dist -Ddist-version=1.0           a release in zig-out/dist (see addDist)
+// zig build dist -Ddist-version=0.1.0         a release in zig-out/dist (see addDist)
 
 const targets = [_]std.Target.Query{
     // linux
@@ -195,7 +195,12 @@ const dist_targets = [_]std.Target.Query{
 };
 
 fn addDist(b: *std.Build) void {
-    const version = b.option([]const u8, "dist-version", "version in the release file names (default: dev)") orelse "dev";
+    const version = b.option([]const u8, "dist-version", "release version, semver such as 0.1.0: in the file names and in unc -version (default: 0.0.0-dev)") orelse "0.0.0-dev";
+    // semver allows only digits, letters, '.', '-' and '+': safe in a C string and in file names
+    _ = std.SemanticVersion.parse(version) catch
+        std.debug.panic("-Ddist-version: \"{s}\" is not a semantic version such as 0.1.0 (no leading v)", .{version});
+    // c_flags plus -DUNC_VERSION="VERSION"; the quotes are part of the macro, no shell is involved
+    const dist_flags = std.mem.concat(b.allocator, []const u8, &.{ &c_flags, &.{b.fmt("-DUNC_VERSION=\"{s}\"", .{version})} }) catch @panic("OOM");
     const dist = b.step("dist", "release files in zig-out/dist: one-file unc.c, binaries, licenses, SHA256SUMS");
     const dir: std.Build.InstallDir = .{ .custom = "dist" };
 
@@ -218,11 +223,13 @@ fn addDist(b: *std.Build) void {
     amalgamate.addArg("amalgamate");
     amalgamate.addFileArg(b.path("unc.c"));
     amalgamate.addFileArg(b.path("xxhash.h"));
+    amalgamate.addArg(version);
     const single = amalgamate.addOutputFileArg("unc.c");
     dist.dependOn(&b.addInstallFileWithDir(single, dir, "unc.c").step);
     sums.addPrefixedFileArg("unc.c=", single);
 
-    // check: it builds alone, from a directory without xxhash.h
+    // check: it builds alone, from a directory without xxhash.h (with c_flags only:
+    // its version comes from the file itself)
     const check = b.addExecutable(.{
         .name = "unc-single-file-check",
         .root_module = b.createModule(.{ .target = b.graph.host, .optimize = .safe, .link_libc = true }),
@@ -254,7 +261,7 @@ fn addDist(b: *std.Build) void {
                 .strip = true,
             }),
         });
-        exe.root_module.addCSourceFile(.{ .file = b.path("unc.c"), .flags = &c_flags });
+        exe.root_module.addCSourceFile(.{ .file = b.path("unc.c"), .flags = dist_flags });
         dist.dependOn(&b.addInstallArtifact(exe, .{
             .dest_dir = .{ .override = dir },
             .dest_sub_path = name,

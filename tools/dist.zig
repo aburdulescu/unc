@@ -1,7 +1,9 @@
 //! Release helper for `zig build dist`; not part of unc.
 //!
-//!   dist amalgamate UNC_C XXHASH_H OUT   unc.c with xxhash.h pasted in place of its
-//!                                        #include line, so it builds as one file
+//!   dist amalgamate UNC_C XXHASH_H VERSION OUT
+//!                                        unc.c with xxhash.h pasted in place of its
+//!                                        #include line, so it builds as one file, and
+//!                                        its default UNC_VERSION "0.0.0-dev" set to VERSION
 //!   dist license XXHASH_H OUT            xxHash's license: the header's first comment
 //!   dist sums OUT NAME=PATH...           SHA256SUMS, in the format `sha256sum -c` and
 //!                                        `shasum -a 256 -c` read
@@ -33,9 +35,16 @@ pub fn main(init: std.process.Init) !void {
     const cmd = args[1];
 
     if (mem.eql(u8, cmd, "amalgamate")) {
-        if (args.len != 5) fail("usage: dist amalgamate UNC_C XXHASH_H OUT", .{});
-        const unc = readAll(io, a, args[2]);
+        if (args.len != 6) fail("usage: dist amalgamate UNC_C XXHASH_H VERSION OUT", .{});
+        const unc_in = readAll(io, a, args[2]);
         const xxh = readAll(io, a, args[3]);
+        const version = args[4];
+
+        // the version: the one default definition becomes the release's
+        const dev = "\n#define UNC_VERSION \"0.0.0-dev\"\n";
+        const v_at = mem.find(u8, unc_in, dev) orelse fail("{s} has no #define UNC_VERSION \"0.0.0-dev\" line", .{args[2]});
+        if (mem.find(u8, unc_in[v_at + dev.len - 1 ..], dev) != null) fail("{s} defines UNC_VERSION \"0.0.0-dev\" more than once", .{args[2]});
+        const unc = try mem.concat(a, u8, &.{ unc_in[0 .. v_at + 1], "#define UNC_VERSION \"", version, "\"\n", unc_in[v_at + dev.len ..] });
 
         // the include must be a line of its own, and there must be exactly one
         const line = "\n#include \"xxhash.h\"\n";
@@ -51,7 +60,7 @@ pub fn main(init: std.process.Init) !void {
             "// ---- end of xxhash.h ----\n",
             unc[at + line.len ..],
         });
-        writeAll(io, args[4], out);
+        writeAll(io, args[5], out);
         return;
     }
 
