@@ -98,6 +98,7 @@ enum {
     UNC_CHUNK_LEN_MAX = 16 * 1024 * 1024,
     UNC_CHUNK_LEN_DEFAULT = 512 * 1024, // what the sender uses
     UNC_ERROR_TEXT_MAX = 200,
+    UNC_PROGRESS_INTERVAL_MS = 250, // progress line is printed at most this often
 };
 
 // compile-time checks: each one turns an assumption the code relies on into a build error
@@ -157,6 +158,56 @@ double time_delta(i64 t0)
     return (double)(time_now() - t0) / 1000.0 / 1000.0; // ms
 }
 
+typedef struct Progress {
+    bool enabled;
+    bool printed;
+    const char* label;
+    u64 total;
+    i64 t0;
+    i64 last_print;
+} Progress;
+
+static
+void progress_update(Progress* self, const char* label, u64 total)
+{
+    self->label = label;
+    self->total = total;
+    self->t0 = time_now();
+    self->last_print = self->t0;
+}
+
+static
+void progress_start(Progress* self, const char* label, u64 total)
+{
+    *self = (Progress){ .enabled = isatty(STDERR_FILENO) == 1 };
+    progress_update(self, label, total);
+}
+
+// done: position in the file, moved: bytes counted for the rate
+static
+void progress_print(Progress* self, u64 done, u64 moved)
+{
+    if (!self->enabled) return;
+
+    const i64 now = time_now();
+    const bool due = now - self->last_print >= (i64)UNC_PROGRESS_INTERVAL_MS * 1000000;
+    const bool last = self->printed && done == self->total; // the line that stays must say 100%
+    if (!due && !last) return;
+    self->last_print = now;
+
+    if (self->printed) fprintf(stderr, "\033[A\033[K"); // cursor up, erase line
+
+    const double mib = 1024.0 * 1024.0;
+    fprintf(stderr,
+            "%s %.1f/%.1f MiB %.0f%% %.1f MiB/s\n",
+            self->label,
+            (double)done / mib,
+            (double)self->total / mib,
+            100.0 * (double)done / (double)self->total,
+            (double)moved / mib / ((double)(now - self->t0) / 1e9));
+    self->printed = true;
+}
+
 typedef struct IpString {
     char str[INET6_ADDRSTRLEN];
 } IpString;
@@ -165,11 +216,8 @@ static
 IpString ip_string_from(const struct addrinfo* addr)
 {
     IpString self = {0};
-    const void* src =
-        addr->ai_family == AF_INET
-        ?
-        (void*)&((struct sockaddr_in*)addr->ai_addr)->sin_addr
-        :
+    const void* src = addr->ai_family == AF_INET ?
+        (void*)&((struct sockaddr_in*)addr->ai_addr)->sin_addr :
         (void*)&((struct sockaddr_in6*)addr->ai_addr)->sin6_addr;
     inet_ntop(addr->ai_family, src, self.str, sizeof(self.str));
     return self;
@@ -183,9 +231,7 @@ typedef struct TcpConnection {
     int fd;
 } TcpConnection;
 
-// collects why each address failed, so the final error names the real reasons
-// ("127.0.0.1:10224: connect: Connection refused") instead of a fixed text;
-// nothing is printed when a later address works
+// collects why each address failed
 typedef struct Reasons {
     char text[512];
     size_t len;
@@ -195,7 +241,9 @@ static
 void reasons_add(Reasons* self, const char* ip, int port, const char* what, const char* why)
 {
     if (self->len >= sizeof(self->text) - 1) return;
-    int n = snprintf(self->text + self->len, sizeof(self->text) - self->len, "%s%s:%d: %s: %s",
+    int n = snprintf(self->text + self->len,
+                     sizeof(self->text) - self->len,
+                     "%s%s:%d: %s: %s",
                      self->len > 0 ? "; " : "", ip, port, what, why);
     if (n < 0) return;
     self->len += (size_t)n;
@@ -281,7 +329,8 @@ Error tcp_accept(TcpListener self, TcpConnection* conn, IpString* peer)
     for (;;) {
         fd = accept(self.fd, (struct sockaddr*)&addr, &addr_len);
         if (fd != -1) break;
-        if (errno == EINTR || errno == ECONNABORTED) { // interrupted, or the client gave up before we accepted
+        if (errno == EINTR || errno == ECONNABORTED) {
+            // interrupted, or the client gave up before we accepted
             addr_len = sizeof(addr);
             continue;
         }
@@ -343,7 +392,8 @@ Error tcp_dial(TcpConnection* self, const char* address, int port, int timeout_m
             continue;
         }
 
-        if (cr < 0) { // EINPROGRESS: wait for completion
+        if (cr < 0) {
+            // EINPROGRESS: wait for completion
             // one deadline: a signal (EINTR) must not restart the full timeout
             struct pollfd pfd = { .fd = fd, .events = POLLOUT };
             const i64 deadline = time_now() + (i64)timeout_ms * 1000000;
@@ -1282,6 +1332,7 @@ u8* bytes_reserve(u8* ptr, u32* cap, u32 len)
 static
 int recv_conn(TcpConnection conn, IpString conn_addr, int fd_dir, RecvBuffers* bufs)
 {
+    Progress progress = {0};
     int fd_file = -1;
 
     Error err = NULL;
@@ -1357,6 +1408,8 @@ int recv_conn(TcpConnection conn, IpString conn_addr, int fd_dir, RecvBuffers* b
             goto fail;
         }
 
+        fprintf(stderr, "file %s\n", msg_file.name);
+
         bufs->chunk = bytes_reserve(bufs->chunk, &bufs->chunk_cap, msg_file.chunk_len);
         u8* chunk = bufs->chunk;
 
@@ -1418,6 +1471,7 @@ int recv_conn(TcpConnection conn, IpString conn_addr, int fd_dir, RecvBuffers* b
                     fprintf(stderr, "error: %s exists and is not a regular file\n", filename_full);
                     goto fail;
                 }
+                fprintf(stderr, "hashing ...\n");
                 err = open_and_hash(fd_dir, filename_full, chunk, msg_file.chunk_len, num_chunks + 1, hashes);
                 if (err != NULL) {
                     fprintf(stderr, "error: open_and_hash(full): %s\n", err);
@@ -1433,6 +1487,7 @@ int recv_conn(TcpConnection conn, IpString conn_addr, int fd_dir, RecvBuffers* b
                 fprintf(stderr, "error: %s exists and is not a regular file\n", filename_part);
                 goto fail;
             }
+            fprintf(stderr, "hashing ...\n");
             err = open_and_hash(fd_dir, filename_part, chunk, msg_file.chunk_len, num_chunks + 1, hashes);
             if (err != NULL) {
                 fprintf(stderr, "error: open_and_hash(part): %s\n", err);
@@ -1598,6 +1653,7 @@ int recv_conn(TcpConnection conn, IpString conn_addr, int fd_dir, RecvBuffers* b
                         goto fail;
                     }
                     err = NULL;
+                    progress_start(&progress, "copy", msg_start.index * (u64)msg_file.chunk_len);
                     for (u64 i = 0; i < msg_start.index; i += 1) {
                         u32 n = 0;
                         const u64 offset = i * (u64)msg_file.chunk_len;
@@ -1611,6 +1667,7 @@ int recv_conn(TcpConnection conn, IpString conn_addr, int fd_dir, RecvBuffers* b
                             fprintf(stderr, "error: file_write: %s\n", err);
                             break;
                         }
+                        progress_print(&progress, offset + n, offset + n);
                     }
                     close(fd_src);
                     close(fd_dst);
@@ -1646,6 +1703,7 @@ int recv_conn(TcpConnection conn, IpString conn_addr, int fd_dir, RecvBuffers* b
                 Buffer msg_chunk_buf = {.len = msg_chunk_buf_len, .ptr = msg_chunk_buf_ptr };
 
                 err = NULL;
+                progress_start(&progress, "recv", msg_file.size);
                 for (u64 i = msg_start.index; i < num_chunks; i += 1) {
                     Buffer payload = {0};
                     err = recv_msg(conn, MSG_KIND_CHUNK, msg_chunk_buf_len, &msg_chunk_buf, &payload);
@@ -1691,6 +1749,7 @@ int recv_conn(TcpConnection conn, IpString conn_addr, int fd_dir, RecvBuffers* b
                     }
 
                     transfer_size += msg_chunk.len;
+                    progress_print(&progress, i * (u64)msg_file.chunk_len + msg_chunk.len, transfer_size);
                 }
                 if (err != NULL) goto fail;
 
@@ -1720,11 +1779,10 @@ int recv_conn(TcpConnection conn, IpString conn_addr, int fd_dir, RecvBuffers* b
     }
 
     fprintf(stderr,
-            "size %.3f MiB transfer %.3f MiB time %.3f s file %s\n",
+            "summary: size %.3f MiB transfer %.3f MiB time %.3f seconds\n",
             (double)msg_file.size / 1024.0 / 1024.0,
             (double)transfer_size / 1024.0 / 1024.0,
-            time_delta(t0) / 1000.0,
-            msg_file.name);
+            time_delta(t0) / 1000.0);
 
     // cleanup
     if (fd_file != -1) close(fd_file);
@@ -1978,6 +2036,8 @@ int cmd_send(char** args, int args_len)
 
     i64 t0 = time_now();
 
+    fprintf(stderr, "file %s\n", filepath);
+
     // send FILE
     {
         char* name = unc_strdup(filepath_base(filepath));
@@ -2010,6 +2070,7 @@ int cmd_send(char** args, int args_len)
     {
         const u32 msg_len = (u32)msg_have_len(num_chunks + 1);
         Buffer payload = {0};
+        fprintf(stderr, "waiting for receiver ...\n");
         Error err = recv_msg(conn, MSG_KIND_HAVE, msg_len, NULL, &payload);
         if (err != NULL) {
             fprintf(stderr, "error: recv(have): %s\n", err);
@@ -2024,6 +2085,7 @@ int cmd_send(char** args, int args_len)
 
     u64 transfer_size = 0;
     bool started = 0;
+    Progress progress = {0};
 
     // hash and send
     {
@@ -2035,6 +2097,7 @@ int cmd_send(char** args, int args_len)
         u8* buf_ptr = unc_malloc(buf_len);
         u8* chunk = buf_ptr + MSG_HEADER_LEN + (msg_len - chunk_len); // write chunk in place
 
+        progress_start(&progress, "check", file_size);
         for (u64 i = 0; i < num_chunks; i += 1) {
             u32 actual_len = 0;
             Error err = file_read(file_fd, i * (u64)chunk_len, chunk, chunk_len, &actual_len);
@@ -2064,6 +2127,7 @@ int cmd_send(char** args, int args_len)
                         goto fail;
                     }
                     started = 1;
+                    progress_update(&progress, "send", file_size);
                 }
             }
 
@@ -2084,6 +2148,9 @@ int cmd_send(char** args, int args_len)
 
                 transfer_size += actual_len;
             }
+
+            const u64 done = i * (u64)chunk_len + actual_len;
+            progress_print(&progress, done, started ? transfer_size : done);
         }
     }
 
@@ -2113,11 +2180,10 @@ int cmd_send(char** args, int args_len)
     }
 
     fprintf(stderr,
-            "size %.3f MiB transfer %.3f MiB time %.3f s file %s\n",
+            "summary: size %.3f MiB transfer %.3f MiB time %.3f seconds\n",
             (double)file_size / 1024.0 / 1024.0,
             (double)transfer_size / 1024.0 / 1024.0,
-            time_delta(t0) / 1000.0,
-            filepath);
+            time_delta(t0) / 1000.0);
 
     // cleanup
     if (file_fd != -1) close(file_fd);
