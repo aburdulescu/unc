@@ -46,9 +46,10 @@ Files
                 sender with hostile replies, interruptions (receiver
                 killed, frames cut in half, repeated resumes), mode and
                 modification time (kept, updated on an identical resend,
-                setuid and friends refused), the flags in any order, and
-                recv -loop: several transfers, bad peers in
-                between, a killed sender resumed, 300 connections in a row.
+                setuid and friends refused), the flags in any order, no
+                progress line when the output is not a terminal, and
+                recv -loop: several transfers, bad peers in between, a
+                killed sender resumed, 300 connections in a row.
   unit_check.c  includes ../unc.c with main renamed and checks the internal
                 functions: fuzzes every deserializer and filename_validate, and
                 model-checks the resume rule (30,000 random existing/wanted

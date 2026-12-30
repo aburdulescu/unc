@@ -1007,6 +1007,72 @@ fn mtime_extremes_accepted(t: *Case) anyerror!void {
 }
 
 // ---------------------------------------------------------------------------
+// progress line: only for a terminal. The tests send the output to a file, so it must
+// never show up. A pause longer than UNC_PROGRESS_INTERVAL_MS (250 ms) in the middle of
+// the chunks makes sure it would have been printed.
+
+fn expectNoProgress(t: *Case, side: []const u8, out: []const u8) !void {
+    // only the progress line has a rate; from the second one on it also has escape codes
+    if (contains(out, "MiB/s") or mem.findScalar(u8, out, 0x1b) != null)
+        return t.fail("{s} printed progress into a file: {s}", .{ side, try printable(t.a, tail(out, 300)) });
+}
+
+fn receiver_log_has_no_progress(t: *Case) anyerror!void {
+    const data = try t.rand(3 * CHUNK);
+    var r = try Receiver.start(t, t.dst, null);
+    defer r.kill();
+    var cl = try Client.connect(t);
+    defer cl.close();
+    _ = cl.sendMsgs(&.{ try mHandshake(t.a, .{}), try mFile(t.a, data.len, CHUNK, "p.bin", "") });
+    if (cl.reply() != HAVE) return t.fail("no HAVE after FILE", .{});
+    _ = cl.sendMsgs(&.{ try mStart(t.a, 0), try mChunk(t.a, 0, data[0..CHUNK], null) });
+    sleepMs(300);
+    _ = cl.sendMsgs(&.{try mChunk(t.a, 1, data[CHUNK .. 2 * CHUNK], null)});
+    sleepMs(300);
+    _ = cl.sendMsgs(&.{try mChunk(t.a, 2, data[2 * CHUNK ..], null)});
+    const done = cl.reply();
+    cl.close();
+    const f = try r.finish(t, 20_000);
+    if (done != common.DONE or !f.exit.ok()) return t.fail("receiver {s}: {s}", .{ f.exit.describe(t.a), tail(f.err, 300) });
+    try t.expectFile("p.bin", data);
+    try expectNoProgress(t, "receiver", f.err);
+}
+
+fn sender_log_has_no_progress(t: *Case) anyerror!void {
+    // 32 MiB does not fit in the socket buffers: the sender blocks while we pause
+    const num_chunks = 64;
+    const p = try t.writeSrc("p.bin", try t.rand(num_chunks * CHUNK));
+    const lfd = try listenOn(t, PORT);
+    var sp = spawn(t, &.{ "send", p }, try t.path("{s}/sender.out", .{t.root})) catch |err| {
+        _ = c.close(lfd);
+        return err;
+    };
+    defer sp.kill();
+    const fd = acceptWithin(t, lfd, 10_000) catch |err| {
+        _ = c.close(lfd);
+        return err;
+    };
+    _ = c.close(lfd);
+    defer _ = c.close(fd);
+
+    _ = recvFrame(t.a, fd); // HANDSHAKE
+    _ = recvFrame(t.a, fd); // FILE
+    _ = sendAll(fd, try frameOf(t.a, HAVE, &.{ 0, 0, 0, 0 }));
+    _ = recvFrame(t.a, fd); // START
+    sleepMs(300);
+    for (0..num_chunks) |i| {
+        const f = recvFrame(t.a, fd) orelse return t.fail("the sender stopped before chunk {d}", .{i});
+        if (f.kind != CHUNKMSG) return t.fail("message kind {d} instead of chunk {d}", .{ f.kind, i });
+    }
+    _ = sendAll(fd, try frameOf(t.a, common.DONE, ""));
+
+    const e = sp.waitFor(15_000);
+    const out = t.readFile(sp.out_path) orelse "";
+    if (!e.ok()) return t.fail("sender {s}: {s}", .{ e.describe(t.a), tail(out, 300) });
+    try expectNoProgress(t, "sender", out);
+}
+
+// ---------------------------------------------------------------------------
 // recv -loop: one receiver, many transfers
 
 /// unc recv -loop DIR on the default port
@@ -1211,6 +1277,8 @@ const tests = [_]Test{
     T("meta/update_over_read_only_file", "not-finished", update_over_read_only_file),
     T("meta/mtime_extremes_accepted", "not-finished", mtime_extremes_accepted),
     T("hostile/mode_beyond_permission_bits_refused", "not-finished", mode_beyond_permission_bits_refused),
+    T("progress/receiver_log_has_no_progress", "", receiver_log_has_no_progress),
+    T("progress/sender_log_has_no_progress", "", sender_log_has_no_progress),
     T("loop/several_transfers", "qol-serve", loop_several_transfers),
     T("loop/survives_bad_peers", "qol-serve", loop_survives_bad_peers),
     T("loop/sender_killed_then_resumes", "qol-serve", loop_sender_killed_then_resumes),
